@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # The `phosphor` control module: a plugin of the `control` seam that a
-# phosphor-control ModuleHost (Facet) loads. It exposes outputs, keyboard, input,
-# cursor, key bindings, gestures, workspaces, decorations, compositor effects,
+# phosphor-control ModuleHost (Facet) loads. It exposes outputs, keyboard, pointer,
+# focus, key bindings, gestures, workspaces, decorations, compositor effects,
 # accessibility, XWayland, session and power, privacy, plugins, system and
 # compatibility, and about pages backed by Phosphor's JSON config and live
 # PhosphorIpc socket.
@@ -45,19 +45,24 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/BindsPage.qml
         qml/ChoiceRow.qml
         qml/CompatibilityPage.qml
-        qml/CursorPage.qml
         qml/DecorationsPage.qml
+        qml/DeviceColumns.qml
         qml/EffectsPage.qml
         qml/EnvironmentTab.qml
+        qml/FocusPage.qml
         qml/GesturesPage.qml
         qml/IdleLockTab.qml
-        qml/InputPage.qml
         qml/KeyboardPage.qml
         qml/NightLightScreensExtension.qml
+        qml/NumberField.qml
         qml/OutputsPage.qml
         qml/PageRow.qml
         qml/PickDialog.qml
         qml/PluginsPage.qml
+        qml/PointerDevicesTab.qml
+        qml/PointerLookTab.qml
+        qml/PointerPage.qml
+        qml/PointerTabletTab.qml
         qml/PrivacyPage.qml
         qml/RowPlaces.qml
         qml/SessionPage.qml
@@ -101,16 +106,14 @@ add_library(phosphor_control_module_core STATIC
     commandtext.h
     compatibilitypagecontroller.cpp
     compatibilitypagecontroller.h
-    cursorpagecontroller.cpp
-    cursorpagecontroller.h
     decorationspagecontroller.cpp
     decorationspagecontroller.h
     effectspagecontroller.cpp
     effectspagecontroller.h
+    focuspagecontroller.cpp
+    focuspagecontroller.h
     gesturespagecontroller.cpp
     gesturespagecontroller.h
-    inputpagecontroller.cpp
-    inputpagecontroller.h
     keyboardcatalog.cpp
     keyboardcatalog.h
     keyboardpagecontroller.cpp
@@ -132,6 +135,10 @@ add_library(phosphor_control_module_core STATIC
     phosphorplacementhost.h
     pluginspagecontroller.cpp
     pluginspagecontroller.h
+    pointerlookdomain.cpp
+    pointerlookdomain.h
+    pointerpagecontroller.cpp
+    pointerpagecontroller.h
     privacypagecontroller.cpp
     privacypagecontroller.h
     sessionpagecontroller.cpp

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "inputpagecontroller.h"
+#include "pointerpagecontroller.h"
 
 #include "jsonedit.h"
 #include "phosphorconfigstore.h"
@@ -10,17 +10,19 @@
 #include <QCoreApplication>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QMetaObject>
+#include <QMetaProperty>
+
+#include <linux/input-event-codes.h>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 
 namespace Phosphor::ControlModule {
 
 namespace {
-constexpr int kMinFfmDelayMs = 0;
-constexpr int kMaxFfmDelayMs = 2000;
-constexpr double kMaxFfmScrollAmount = 1000.0;
 constexpr double kMinAccelSpeed = -1.0;
 constexpr double kMaxAccelSpeed = 1.0;
 constexpr double kMinScrollFactor = 0.1;
@@ -69,9 +71,53 @@ constexpr double kFloatEps = 1e-4;
     return false;
 }
 
+/// The word for a button of a mouse, or its number. A side button of a mouse has one of two codes.
+[[nodiscard]] QString scrollButtonWord(int button)
+{
+    switch (button) {
+    case 0:
+        return QStringLiteral("none");
+    case BTN_MIDDLE:
+        return QStringLiteral("middle");
+    case BTN_SIDE:
+    case BTN_BACK:
+        return QStringLiteral("back");
+    case BTN_EXTRA:
+    case BTN_FORWARD:
+        return QStringLiteral("forward");
+    default:
+        return QString::number(button);
+    }
+}
+
+/// The button of a word that the page offers
+[[nodiscard]] std::optional<int> scrollButtonOf(const QString& word)
+{
+    for (const int button : {0, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA}) {
+        if (scrollButtonWord(button) == word) {
+            return button;
+        }
+    }
+    return std::nullopt;
+}
+
+/// The values of the properties that the page can set
+[[nodiscard]] QVariantMap writableValues(const PointerPageController& controller)
+{
+    QVariantMap values;
+    const QMetaObject& meta = PointerPageController::staticMetaObject;
+    for (int i = meta.propertyOffset(); i < meta.propertyCount(); ++i) {
+        const QMetaProperty property = meta.property(i);
+        if (property.isWritable()) {
+            values.insert(QString::fromLatin1(property.name()), property.read(&controller));
+        }
+    }
+    return values;
+}
+
 } // namespace
 
-bool InputPageController::InputState::mouseEqual(const InputState& other) const noexcept
+bool PointerPageController::PointerState::mouseEqual(const PointerState& other) const noexcept
 {
     return approxEqual(mouseAccelSpeed, other.mouseAccelSpeed) && mouseAccelProfile == other.mouseAccelProfile
         && mouseNaturalScroll == other.mouseNaturalScroll && mouseLeftHanded == other.mouseLeftHanded
@@ -80,7 +126,7 @@ bool InputPageController::InputState::mouseEqual(const InputState& other) const 
         && mouseScrollButtonLock == other.mouseScrollButtonLock;
 }
 
-bool InputPageController::InputState::touchpadEqual(const InputState& other) const noexcept
+bool PointerPageController::PointerState::touchpadEqual(const PointerState& other) const noexcept
 {
     return touchpadTapToClick == other.touchpadTapToClick && touchpadTapAndDrag == other.touchpadTapAndDrag
         && touchpadTapDragLock == other.touchpadTapDragLock && touchpadTapButtonMap == other.touchpadTapButtonMap
@@ -94,7 +140,7 @@ bool InputPageController::InputState::touchpadEqual(const InputState& other) con
         && touchpadSendEventsMode == other.touchpadSendEventsMode;
 }
 
-bool InputPageController::InputState::trackpointEqual(const InputState& other) const noexcept
+bool PointerPageController::PointerState::trackpointEqual(const PointerState& other) const noexcept
 {
     return approxEqual(trackpointAccelSpeed, other.trackpointAccelSpeed)
         && trackpointAccelProfile == other.trackpointAccelProfile
@@ -104,7 +150,7 @@ bool InputPageController::InputState::trackpointEqual(const InputState& other) c
         && trackpointScrollButtonLock == other.trackpointScrollButtonLock;
 }
 
-bool InputPageController::InputState::tabletEqual(const InputState& other) const noexcept
+bool PointerPageController::PointerState::tabletEqual(const PointerState& other) const noexcept
 {
     return tabletOutputName == other.tabletOutputName && tabletLeftHanded == other.tabletLeftHanded
         && tabletRotationDegrees == other.tabletRotationDegrees && tabletRelativeMode == other.tabletRelativeMode
@@ -115,614 +161,587 @@ bool InputPageController::InputState::tabletEqual(const InputState& other) const
         && approxEqual(tabletPressureGamma, other.tabletPressureGamma);
 }
 
-bool InputPageController::InputState::touchEqual(const InputState& other) const noexcept
+bool PointerPageController::PointerState::touchEqual(const PointerState& other) const noexcept
 {
     return touchOutputName == other.touchOutputName;
 }
 
-bool InputPageController::InputState::operator==(const InputState& other) const noexcept
+bool PointerPageController::PointerState::operator==(const PointerState& other) const noexcept
 {
-    return focusPolicy == other.focusPolicy && raiseOnClick == other.raiseOnClick && raiseOnFocus == other.raiseOnFocus
-        && warpMouseToFocus == other.warpMouseToFocus && focusFollowsMouseDelayMs == other.focusFollowsMouseDelayMs
-        && approxEqual(focusFollowsMouseMaxScrollAmount, other.focusFollowsMouseMaxScrollAmount)
-        && middleClickPaste == other.middleClickPaste && focusStealingPrevention == other.focusStealingPrevention
-        && mouseEqual(other) && touchpadEqual(other) && trackpointEqual(other) && tabletEqual(other)
-        && touchEqual(other) && deviceOverrides == other.deviceOverrides;
+    return middleClickPaste == other.middleClickPaste && mouseEqual(other) && touchpadEqual(other)
+        && trackpointEqual(other) && tabletEqual(other) && touchEqual(other)
+        && deviceOverrides == other.deviceOverrides;
 }
 
-InputPageController::InputPageController(const QString& id, PhosphorConfigStore* store, QObject* parent)
-    : PageController(id, parent)
-    , m_store(store)
-{
-    initController();
-}
-
-InputPageController::InputPageController(const QString& id, PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
-                                         QObject* parent)
+PointerPageController::PointerPageController(const QString& id, PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
+                                             QObject* parent)
     : PageController(id, parent)
     , m_store(store)
     , m_ipc(ipc)
-{
-    initController();
-}
-
-void InputPageController::initController()
+    , m_look(new PointerLookDomain(store, ipc, this))
+    , m_defaults(writableValues(*this))
 {
     QString err;
-    InputState initial;
+    PointerState initial;
     if (loadFromStore(initial, err)) {
         m_saved = initial;
     }
     m_staged = m_saved;
 
-    if (m_ipc) {
-        connect(m_ipc, &PhosphorIpcBridge::connectedChanged, this, [this]() {
-            if (m_ipc && m_ipc->isConnected()) {
-                refreshDevices();
-            } else {
-                ++m_devicesRefreshGen;
-                if (!m_connectedDevices.isEmpty()) {
-                    m_connectedDevices.clear();
-                    Q_EMIT connectedDevicesChanged();
-                }
-            }
-        });
-        if (m_ipc->isConnected()) {
+    connect(this, &PointerPageController::deviceOverridesChanged, this, &PointerPageController::devicesChanged);
+    if (!m_ipc) {
+        return;
+    }
+    const auto refresh = [this] {
+        if (m_ipc && m_ipc->isConnected()) {
             refreshDevices();
+            refreshScreens();
+        } else {
+            forgetDevices();
         }
+    };
+    connect(m_ipc, &PhosphorIpcBridge::connectedChanged, this, refresh);
+    connect(m_ipc, &PhosphorIpcBridge::eventReceived, this, [this](const QString& target) {
+        if (target == QLatin1String("input")) {
+            refreshDevices();
+        } else if (target == QLatin1String("outputs")) {
+            refreshScreens();
+        }
+    });
+    if (m_ipc->isConnected()) {
+        refresh();
     }
 }
 
-QString InputPageController::focusPolicy() const
+PointerLookDomain* PointerPageController::look() const noexcept
 {
-    return m_staged.focusPolicy;
+    return m_look;
 }
 
-void InputPageController::setFocusPolicy(const QString& policy)
+QVariantMap PointerPageController::defaults() const
 {
-    InputState next = m_staged;
-    next.focusPolicy = normalizeFocusPolicy(policy);
-    setStaged(next);
+    return m_defaults;
 }
 
-bool InputPageController::raiseOnClick() const noexcept
-{
-    return m_staged.raiseOnClick;
-}
-
-void InputPageController::setRaiseOnClick(bool enabled)
-{
-    InputState next = m_staged;
-    next.raiseOnClick = enabled;
-    setStaged(next);
-}
-
-bool InputPageController::raiseOnFocus() const noexcept
-{
-    return m_staged.raiseOnFocus;
-}
-
-void InputPageController::setRaiseOnFocus(bool enabled)
-{
-    InputState next = m_staged;
-    next.raiseOnFocus = enabled;
-    setStaged(next);
-}
-
-bool InputPageController::warpMouseToFocus() const noexcept
-{
-    return m_staged.warpMouseToFocus;
-}
-
-void InputPageController::setWarpMouseToFocus(bool enabled)
-{
-    InputState next = m_staged;
-    next.warpMouseToFocus = enabled;
-    setStaged(next);
-}
-
-int InputPageController::focusFollowsMouseDelayMs() const noexcept
-{
-    return m_staged.focusFollowsMouseDelayMs;
-}
-
-void InputPageController::setFocusFollowsMouseDelayMs(int delayMs)
-{
-    InputState next = m_staged;
-    next.focusFollowsMouseDelayMs = std::clamp(delayMs, kMinFfmDelayMs, kMaxFfmDelayMs);
-    setStaged(next);
-}
-
-double InputPageController::focusFollowsMouseMaxScrollAmount() const noexcept
-{
-    return m_staged.focusFollowsMouseMaxScrollAmount;
-}
-
-void InputPageController::setFocusFollowsMouseMaxScrollAmount(double amount)
-{
-    InputState next = m_staged;
-    next.focusFollowsMouseMaxScrollAmount = clampFinite(amount, 0.0, kMaxFfmScrollAmount, 0.0);
-    setStaged(next);
-}
-
-bool InputPageController::middleClickPaste() const noexcept
+bool PointerPageController::middleClickPaste() const noexcept
 {
     return m_staged.middleClickPaste;
 }
 
-void InputPageController::setMiddleClickPaste(bool enabled)
+void PointerPageController::setMiddleClickPaste(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.middleClickPaste = enabled;
     setStaged(next);
 }
 
-QString InputPageController::focusStealingPrevention() const
-{
-    return m_staged.focusStealingPrevention;
-}
-
-void InputPageController::setFocusStealingPrevention(const QString& level)
-{
-    InputState next = m_staged;
-    next.focusStealingPrevention = normalizeFocusStealingPrevention(level);
-    setStaged(next);
-}
-
-double InputPageController::mouseAccelSpeed() const noexcept
+double PointerPageController::mouseAccelSpeed() const noexcept
 {
     return m_staged.mouseAccelSpeed;
 }
 
-void InputPageController::setMouseAccelSpeed(double speed)
+void PointerPageController::setMouseAccelSpeed(double speed)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.mouseAccelSpeed = clampFinite(speed, kMinAccelSpeed, kMaxAccelSpeed, 0.0);
     setStaged(next);
 }
 
-QString InputPageController::mouseAccelProfile() const
+QString PointerPageController::mouseAccelProfile() const
 {
     return m_staged.mouseAccelProfile;
 }
 
-void InputPageController::setMouseAccelProfile(const QString& profile)
+void PointerPageController::setMouseAccelProfile(const QString& profile)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.mouseAccelProfile = normalizeAccelProfile(profile);
     setStaged(next);
 }
 
-bool InputPageController::mouseNaturalScroll() const noexcept
+bool PointerPageController::mouseNaturalScroll() const noexcept
 {
     return m_staged.mouseNaturalScroll;
 }
 
-void InputPageController::setMouseNaturalScroll(bool enabled)
+void PointerPageController::setMouseNaturalScroll(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.mouseNaturalScroll = enabled;
     setStaged(next);
 }
 
-bool InputPageController::mouseLeftHanded() const noexcept
+bool PointerPageController::mouseLeftHanded() const noexcept
 {
     return m_staged.mouseLeftHanded;
 }
 
-void InputPageController::setMouseLeftHanded(bool enabled)
+void PointerPageController::setMouseLeftHanded(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.mouseLeftHanded = enabled;
     setStaged(next);
 }
 
-bool InputPageController::mouseMiddleEmulation() const noexcept
+bool PointerPageController::mouseMiddleEmulation() const noexcept
 {
     return m_staged.mouseMiddleEmulation;
 }
 
-void InputPageController::setMouseMiddleEmulation(bool enabled)
+void PointerPageController::setMouseMiddleEmulation(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.mouseMiddleEmulation = enabled;
     setStaged(next);
 }
 
-double InputPageController::mouseScrollFactor() const noexcept
+double PointerPageController::mouseScrollFactor() const noexcept
 {
     return m_staged.mouseScrollFactor;
 }
 
-void InputPageController::setMouseScrollFactor(double factor)
+void PointerPageController::setMouseScrollFactor(double factor)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.mouseScrollFactor = clampFinite(factor, kMinScrollFactor, kMaxScrollFactor, 1.0);
     setStaged(next);
 }
 
-QString InputPageController::mouseScrollMethod() const
+QString PointerPageController::mouseScrollMethod() const
 {
     return m_staged.mouseScrollMethod;
 }
 
-void InputPageController::setMouseScrollMethod(const QString& method)
+void PointerPageController::setMouseScrollMethod(const QString& method)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.mouseScrollMethod = normalizeScrollMethod(method, QStringLiteral("none"));
     setStaged(next);
 }
 
-int InputPageController::mouseScrollButton() const noexcept
+int PointerPageController::mouseScrollButton() const noexcept
 {
     return m_staged.mouseScrollButton;
 }
 
-void InputPageController::setMouseScrollButton(int button)
+void PointerPageController::setMouseScrollButton(int button)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.mouseScrollButton = std::clamp(button, 0, kMaxScrollButton);
     setStaged(next);
 }
 
-bool InputPageController::mouseScrollButtonLock() const noexcept
+QString PointerPageController::mouseScrollWith() const
+{
+    if (m_staged.mouseScrollMethod != QLatin1String("on-button-down")) {
+        return m_staged.mouseScrollMethod;
+    }
+    return m_staged.mouseScrollButton == 0 ? QStringLiteral("default") : scrollButtonWord(m_staged.mouseScrollButton);
+}
+
+void PointerPageController::setMouseScrollWith(const QString& button)
+{
+    const std::optional<int> code = scrollButtonOf(button);
+    // Different values of the file can have the same word, and the one of the file stays.
+    if (!code || button == mouseScrollWith()) {
+        return;
+    }
+    PointerState next = m_staged;
+    next.mouseScrollButton = *code;
+    next.mouseScrollMethod = next.mouseScrollButton == 0 ? QStringLiteral("none") : QStringLiteral("on-button-down");
+    setStaged(next);
+}
+
+bool PointerPageController::mouseScrollButtonLock() const noexcept
 {
     return m_staged.mouseScrollButtonLock;
 }
 
-void InputPageController::setMouseScrollButtonLock(bool enabled)
+void PointerPageController::setMouseScrollButtonLock(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.mouseScrollButtonLock = enabled;
     setStaged(next);
 }
 
-bool InputPageController::touchpadTapToClick() const noexcept
+bool PointerPageController::touchpadTapToClick() const noexcept
 {
     return m_staged.touchpadTapToClick;
 }
 
-void InputPageController::setTouchpadTapToClick(bool enabled)
+void PointerPageController::setTouchpadTapToClick(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchpadTapToClick = enabled;
     setStaged(next);
 }
 
-bool InputPageController::touchpadTapAndDrag() const noexcept
+bool PointerPageController::touchpadTapAndDrag() const noexcept
 {
     return m_staged.touchpadTapAndDrag;
 }
 
-void InputPageController::setTouchpadTapAndDrag(bool enabled)
+void PointerPageController::setTouchpadTapAndDrag(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchpadTapAndDrag = enabled;
     setStaged(next);
 }
 
-bool InputPageController::touchpadTapDragLock() const noexcept
+bool PointerPageController::touchpadTapDragLock() const noexcept
 {
     return m_staged.touchpadTapDragLock;
 }
 
-void InputPageController::setTouchpadTapDragLock(bool enabled)
+void PointerPageController::setTouchpadTapDragLock(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchpadTapDragLock = enabled;
     setStaged(next);
 }
 
-QString InputPageController::touchpadTapButtonMap() const
+QString PointerPageController::touchpadTapDrag() const
+{
+    if (!m_staged.touchpadTapAndDrag) {
+        return QStringLiteral("off");
+    }
+    return m_staged.touchpadTapDragLock ? QStringLiteral("lock") : QStringLiteral("on");
+}
+
+void PointerPageController::setTouchpadTapDrag(const QString& mode)
+{
+    if (mode == touchpadTapDrag()) {
+        return;
+    }
+    PointerState next = m_staged;
+    next.touchpadTapAndDrag = mode != QLatin1String("off");
+    next.touchpadTapDragLock = mode == QLatin1String("lock");
+    setStaged(next);
+}
+
+QString PointerPageController::touchpadTapButtonMap() const
 {
     return m_staged.touchpadTapButtonMap;
 }
 
-void InputPageController::setTouchpadTapButtonMap(const QString& map)
+void PointerPageController::setTouchpadTapButtonMap(const QString& map)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchpadTapButtonMap = normalizeTapButtonMap(map);
     setStaged(next);
 }
 
-bool InputPageController::touchpadNaturalScroll() const noexcept
+bool PointerPageController::touchpadNaturalScroll() const noexcept
 {
     return m_staged.touchpadNaturalScroll;
 }
 
-void InputPageController::setTouchpadNaturalScroll(bool enabled)
+void PointerPageController::setTouchpadNaturalScroll(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchpadNaturalScroll = enabled;
     setStaged(next);
 }
 
-bool InputPageController::touchpadDisableWhileTyping() const noexcept
+bool PointerPageController::touchpadDisableWhileTyping() const noexcept
 {
     return m_staged.touchpadDisableWhileTyping;
 }
 
-void InputPageController::setTouchpadDisableWhileTyping(bool enabled)
+void PointerPageController::setTouchpadDisableWhileTyping(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchpadDisableWhileTyping = enabled;
     setStaged(next);
 }
 
-bool InputPageController::touchpadLeftHanded() const noexcept
+bool PointerPageController::touchpadLeftHanded() const noexcept
 {
     return m_staged.touchpadLeftHanded;
 }
 
-void InputPageController::setTouchpadLeftHanded(bool enabled)
+void PointerPageController::setTouchpadLeftHanded(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchpadLeftHanded = enabled;
     setStaged(next);
 }
 
-bool InputPageController::touchpadMiddleEmulation() const noexcept
+bool PointerPageController::touchpadMiddleEmulation() const noexcept
 {
     return m_staged.touchpadMiddleEmulation;
 }
 
-void InputPageController::setTouchpadMiddleEmulation(bool enabled)
+void PointerPageController::setTouchpadMiddleEmulation(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchpadMiddleEmulation = enabled;
     setStaged(next);
 }
 
-QString InputPageController::touchpadScrollMethod() const
+QString PointerPageController::touchpadScrollMethod() const
 {
     return m_staged.touchpadScrollMethod;
 }
 
-void InputPageController::setTouchpadScrollMethod(const QString& method)
+void PointerPageController::setTouchpadScrollMethod(const QString& method)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchpadScrollMethod = normalizeScrollMethod(method, QStringLiteral("two-finger"));
     setStaged(next);
 }
 
-QString InputPageController::touchpadClickMethod() const
+QString PointerPageController::touchpadClickMethod() const
 {
     return m_staged.touchpadClickMethod;
 }
 
-void InputPageController::setTouchpadClickMethod(const QString& method)
+void PointerPageController::setTouchpadClickMethod(const QString& method)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchpadClickMethod = normalizeClickMethod(method);
     setStaged(next);
 }
 
-QString InputPageController::touchpadAccelProfile() const
+QString PointerPageController::touchpadAccelProfile() const
 {
     return m_staged.touchpadAccelProfile;
 }
 
-void InputPageController::setTouchpadAccelProfile(const QString& profile)
+void PointerPageController::setTouchpadAccelProfile(const QString& profile)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchpadAccelProfile = normalizeAccelProfile(profile);
     setStaged(next);
 }
 
-double InputPageController::touchpadAccelSpeed() const noexcept
+double PointerPageController::touchpadAccelSpeed() const noexcept
 {
     return m_staged.touchpadAccelSpeed;
 }
 
-void InputPageController::setTouchpadAccelSpeed(double speed)
+void PointerPageController::setTouchpadAccelSpeed(double speed)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchpadAccelSpeed = clampFinite(speed, kMinAccelSpeed, kMaxAccelSpeed, 0.0);
     setStaged(next);
 }
 
-double InputPageController::touchpadScrollFactor() const noexcept
+double PointerPageController::touchpadScrollFactor() const noexcept
 {
     return m_staged.touchpadScrollFactor;
 }
 
-void InputPageController::setTouchpadScrollFactor(double factor)
+void PointerPageController::setTouchpadScrollFactor(double factor)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchpadScrollFactor = clampFinite(factor, kMinScrollFactor, kMaxScrollFactor, 1.0);
     setStaged(next);
 }
 
-QString InputPageController::touchpadSendEventsMode() const
+QString PointerPageController::touchpadSendEventsMode() const
 {
     return m_staged.touchpadSendEventsMode;
 }
 
-void InputPageController::setTouchpadSendEventsMode(const QString& mode)
+void PointerPageController::setTouchpadSendEventsMode(const QString& mode)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchpadSendEventsMode = normalizeSendEventsMode(mode);
     setStaged(next);
 }
 
-double InputPageController::trackpointAccelSpeed() const noexcept
+double PointerPageController::trackpointAccelSpeed() const noexcept
 {
     return m_staged.trackpointAccelSpeed;
 }
 
-void InputPageController::setTrackpointAccelSpeed(double speed)
+void PointerPageController::setTrackpointAccelSpeed(double speed)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.trackpointAccelSpeed = clampFinite(speed, kMinAccelSpeed, kMaxAccelSpeed, 0.0);
     setStaged(next);
 }
 
-QString InputPageController::trackpointAccelProfile() const
+QString PointerPageController::trackpointAccelProfile() const
 {
     return m_staged.trackpointAccelProfile;
 }
 
-void InputPageController::setTrackpointAccelProfile(const QString& profile)
+void PointerPageController::setTrackpointAccelProfile(const QString& profile)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.trackpointAccelProfile = normalizeAccelProfile(profile);
     setStaged(next);
 }
 
-bool InputPageController::trackpointNaturalScroll() const noexcept
+bool PointerPageController::trackpointNaturalScroll() const noexcept
 {
     return m_staged.trackpointNaturalScroll;
 }
 
-void InputPageController::setTrackpointNaturalScroll(bool enabled)
+void PointerPageController::setTrackpointNaturalScroll(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.trackpointNaturalScroll = enabled;
     setStaged(next);
 }
 
-double InputPageController::trackpointScrollFactor() const noexcept
+double PointerPageController::trackpointScrollFactor() const noexcept
 {
     return m_staged.trackpointScrollFactor;
 }
 
-void InputPageController::setTrackpointScrollFactor(double factor)
+void PointerPageController::setTrackpointScrollFactor(double factor)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.trackpointScrollFactor = clampFinite(factor, kMinScrollFactor, kMaxScrollFactor, 1.0);
     setStaged(next);
 }
 
-int InputPageController::trackpointScrollButton() const noexcept
+int PointerPageController::trackpointScrollButton() const noexcept
 {
     return m_staged.trackpointScrollButton;
 }
 
-void InputPageController::setTrackpointScrollButton(int button)
+void PointerPageController::setTrackpointScrollButton(int button)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.trackpointScrollButton = std::clamp(button, 0, kMaxScrollButton);
     setStaged(next);
 }
 
-bool InputPageController::trackpointScrollButtonLock() const noexcept
+QString PointerPageController::trackpointScrollWith() const
+{
+    return scrollButtonWord(m_staged.trackpointScrollButton);
+}
+
+void PointerPageController::setTrackpointScrollWith(const QString& button)
+{
+    const std::optional<int> code = scrollButtonOf(button);
+    if (code && button != trackpointScrollWith()) {
+        setTrackpointScrollButton(*code);
+    }
+}
+
+bool PointerPageController::trackpointScrollButtonLock() const noexcept
 {
     return m_staged.trackpointScrollButtonLock;
 }
 
-void InputPageController::setTrackpointScrollButtonLock(bool enabled)
+void PointerPageController::setTrackpointScrollButtonLock(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.trackpointScrollButtonLock = enabled;
     setStaged(next);
 }
 
-QString InputPageController::tabletOutputName() const
+QString PointerPageController::tabletOutputName() const
 {
     return m_staged.tabletOutputName;
 }
 
-void InputPageController::setTabletOutputName(const QString& name)
+void PointerPageController::setTabletOutputName(const QString& name)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.tabletOutputName = name.trimmed();
     setStaged(next);
 }
 
-bool InputPageController::tabletLeftHanded() const noexcept
+bool PointerPageController::tabletLeftHanded() const noexcept
 {
     return m_staged.tabletLeftHanded;
 }
 
-void InputPageController::setTabletLeftHanded(bool enabled)
+void PointerPageController::setTabletLeftHanded(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.tabletLeftHanded = enabled;
     setStaged(next);
 }
 
-int InputPageController::tabletRotationDegrees() const noexcept
+int PointerPageController::tabletRotationDegrees() const noexcept
 {
     return m_staged.tabletRotationDegrees;
 }
 
-void InputPageController::setTabletRotationDegrees(int degrees)
+void PointerPageController::setTabletRotationDegrees(int degrees)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.tabletRotationDegrees = normalizeRotation(degrees);
     setStaged(next);
 }
 
-bool InputPageController::tabletRelativeMode() const noexcept
+bool PointerPageController::tabletRelativeMode() const noexcept
 {
     return m_staged.tabletRelativeMode;
 }
 
-void InputPageController::setTabletRelativeMode(bool enabled)
+void PointerPageController::setTabletRelativeMode(bool enabled)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.tabletRelativeMode = enabled;
     setStaged(next);
 }
 
-int InputPageController::tabletAreaX() const noexcept
+int PointerPageController::tabletAreaX() const noexcept
 {
     return static_cast<int>(std::lround(m_staged.tabletRegionX * 100.0));
 }
 
-void InputPageController::setTabletAreaX(int percent)
+void PointerPageController::setTabletAreaX(int percent)
 {
-    InputState next = m_staged;
-    next.tabletRegionX = std::clamp(percent, 0, 90) / 100.0;
+    PointerState next = m_staged;
+    next.tabletRegionX = std::clamp(percent, 0, 99) / 100.0;
     next.tabletRegionW = std::min(next.tabletRegionW, 1.0 - next.tabletRegionX);
     setStaged(next);
 }
 
-int InputPageController::tabletAreaY() const noexcept
+int PointerPageController::tabletAreaY() const noexcept
 {
     return static_cast<int>(std::lround(m_staged.tabletRegionY * 100.0));
 }
 
-void InputPageController::setTabletAreaY(int percent)
+void PointerPageController::setTabletAreaY(int percent)
 {
-    InputState next = m_staged;
-    next.tabletRegionY = std::clamp(percent, 0, 90) / 100.0;
+    PointerState next = m_staged;
+    next.tabletRegionY = std::clamp(percent, 0, 99) / 100.0;
     next.tabletRegionH = std::min(next.tabletRegionH, 1.0 - next.tabletRegionY);
     setStaged(next);
 }
 
-int InputPageController::tabletAreaWidth() const noexcept
+int PointerPageController::tabletAreaWidth() const noexcept
 {
     return static_cast<int>(std::lround(m_staged.tabletRegionW * 100.0));
 }
 
-void InputPageController::setTabletAreaWidth(int percent)
+void PointerPageController::setTabletAreaWidth(int percent)
 {
-    InputState next = m_staged;
-    next.tabletRegionW = std::min(std::clamp(percent, 10, 100) / 100.0, 1.0 - next.tabletRegionX);
+    PointerState next = m_staged;
+    next.tabletRegionW = std::min(std::clamp(percent, 1, 100) / 100.0, 1.0 - next.tabletRegionX);
     setStaged(next);
 }
 
-int InputPageController::tabletAreaHeight() const noexcept
+int PointerPageController::tabletAreaHeight() const noexcept
 {
     return static_cast<int>(std::lround(m_staged.tabletRegionH * 100.0));
 }
 
-void InputPageController::setTabletAreaHeight(int percent)
+void PointerPageController::setTabletAreaHeight(int percent)
 {
-    InputState next = m_staged;
-    next.tabletRegionH = std::min(std::clamp(percent, 10, 100) / 100.0, 1.0 - next.tabletRegionY);
+    PointerState next = m_staged;
+    next.tabletRegionH = std::min(std::clamp(percent, 1, 100) / 100.0, 1.0 - next.tabletRegionY);
     setStaged(next);
 }
 
-double InputPageController::tabletPressureMin() const noexcept
+double PointerPageController::tabletPressureMin() const noexcept
 {
     return m_staged.tabletPressureMin;
 }
 
-void InputPageController::setTabletPressureMin(double value)
+void PointerPageController::setTabletPressureMin(double value)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.tabletPressureMin = clampFinite(value, 0.0, 0.95, 0.0);
     if (next.tabletPressureMax < next.tabletPressureMin + 0.05) {
         next.tabletPressureMax = std::min(1.0, next.tabletPressureMin + 0.05);
@@ -730,92 +749,171 @@ void InputPageController::setTabletPressureMin(double value)
     setStaged(next);
 }
 
-double InputPageController::tabletPressureMax() const noexcept
+double PointerPageController::tabletPressureMax() const noexcept
 {
     return m_staged.tabletPressureMax;
 }
 
-void InputPageController::setTabletPressureMax(double value)
+void PointerPageController::setTabletPressureMax(double value)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.tabletPressureMax = clampFinite(value, next.tabletPressureMin + 0.05, 1.0, 1.0);
     setStaged(next);
 }
 
-double InputPageController::tabletPressureGamma() const noexcept
+double PointerPageController::tabletPressureGamma() const noexcept
 {
     return m_staged.tabletPressureGamma;
 }
 
-void InputPageController::setTabletPressureGamma(double value)
+void PointerPageController::setTabletPressureGamma(double value)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.tabletPressureGamma = clampFinite(value, kMinTabletPressureGamma, kMaxTabletPressureGamma, 1.0);
     setStaged(next);
 }
 
-QString InputPageController::touchOutputName() const
+QString PointerPageController::touchOutputName() const
 {
     return m_staged.touchOutputName;
 }
 
-void InputPageController::setTouchOutputName(const QString& name)
+void PointerPageController::setTouchOutputName(const QString& name)
 {
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.touchOutputName = name.trimmed();
     setStaged(next);
 }
 
-QVariantList InputPageController::connectedDevices() const
+bool PointerPageController::hasNoDevice() const
 {
-    return m_connectedDevices;
+    // In a window of another desktop, Phosphor does not know the devices, and the list is empty.
+    return !m_connectedDevices.isEmpty() && pointerDevices().isEmpty();
 }
 
-QVariantList InputPageController::deviceOverrides() const
+QList<QVariantMap> PointerPageController::pointerDevices() const
 {
-    return m_staged.deviceOverrides.toVariantList();
+    QList<QVariantMap> devices;
+    for (const QVariant& device : m_connectedDevices) {
+        const QVariantMap fields = device.toMap();
+        const QString type = fields.value(QStringLiteral("type")).toString();
+        if (type == QLatin1String("mouse") || type == QLatin1String("touchpad")
+            || type == QLatin1String("trackpoint")) {
+            devices.append(fields);
+        }
+    }
+    return devices;
 }
 
-void InputPageController::refreshDevices()
+QStringList PointerPageController::otherDevices() const
 {
-    const quint64 gen = ++m_devicesRefreshGen;
+    QStringList names;
+    const QList<QVariantMap> devices = pointerDevices();
+    for (const QVariantMap& device : devices) {
+        const QString name = device.value(QStringLiteral("name")).toString().trimmed();
+        if (!name.isEmpty() && !names.contains(name)) {
+            names.append(name);
+        }
+    }
+    for (const QJsonValue& settings : m_staged.deviceOverrides) {
+        names.removeAll(settings.toObject().value(QLatin1String("matchName")).toString().trimmed());
+    }
+    return names;
+}
+
+QStringList PointerPageController::screens() const
+{
+    return m_screens;
+}
+
+void PointerPageController::refreshDevices()
+{
     if (!m_ipc || !m_ipc->isConnected()) {
         return;
     }
-    const QPointer<InputPageController> guard(this);
+    const quint64 gen = ++m_devicesRefreshGen;
+    const QPointer<PointerPageController> guard(this);
     m_ipc->call(QStringLiteral("input"), QStringLiteral("devices"), {},
                 [guard, gen](const PhosphorIpc::IpcReply& reply) {
-                    if (!guard || !guard->m_ipc || !guard->m_ipc->isConnected() || gen != guard->m_devicesRefreshGen
-                        || reply.isError() || !reply.result.isArray()) {
+                    if (!guard || gen != guard->m_devicesRefreshGen || reply.isError() || !reply.result.isArray()) {
                         return;
                     }
                     const QVariantList next = reply.result.toArray().toVariantList();
                     if (guard->m_connectedDevices != next) {
                         guard->m_connectedDevices = next;
-                        Q_EMIT guard->connectedDevicesChanged();
+                        Q_EMIT guard->devicesChanged();
                     }
                 });
 }
 
-void InputPageController::addDeviceOverride(const QString& matchName)
+void PointerPageController::refreshScreens()
+{
+    if (!m_ipc || !m_ipc->isConnected()) {
+        return;
+    }
+    const quint64 gen = ++m_screensRefreshGen;
+    const QPointer<PointerPageController> guard(this);
+    m_ipc->call(QStringLiteral("outputs"), QStringLiteral("list"), {},
+                [guard, gen](const PhosphorIpc::IpcReply& reply) {
+                    if (!guard || gen != guard->m_screensRefreshGen || reply.isError() || !reply.result.isArray()) {
+                        return;
+                    }
+                    QStringList next;
+                    const QJsonArray outputs = reply.result.toArray();
+                    for (const QJsonValue& output : outputs) {
+                        const QString name = output.toObject().value(QLatin1String("name")).toString();
+                        if (!name.isEmpty()) {
+                            next.append(name);
+                        }
+                    }
+                    guard->setScreens(next);
+                });
+}
+
+void PointerPageController::setScreens(const QStringList& screens)
+{
+    if (m_screens != screens) {
+        m_screens = screens;
+        Q_EMIT screensChanged();
+    }
+}
+
+void PointerPageController::forgetDevices()
+{
+    // An answer that is on its way is from before the end of the connection.
+    ++m_devicesRefreshGen;
+    ++m_screensRefreshGen;
+    if (!m_connectedDevices.isEmpty()) {
+        m_connectedDevices.clear();
+        Q_EMIT devicesChanged();
+    }
+    setScreens({});
+}
+
+QVariantList PointerPageController::deviceOverrides() const
+{
+    return m_staged.deviceOverrides.toVariantList();
+}
+
+void PointerPageController::addDeviceOverride(const QString& matchName)
 {
     const QString trimmed = matchName.trimmed();
     if (trimmed.isEmpty()) {
         return;
     }
-    InputState next = m_staged;
+    PointerState next = m_staged;
     QJsonObject entry;
     entry.insert(QLatin1String("matchName"), trimmed);
     next.deviceOverrides.append(entry);
     setStaged(next);
 }
 
-void InputPageController::updateDeviceOverride(int index, const QVariantMap& fields)
+void PointerPageController::updateDeviceOverride(int index, const QVariantMap& fields)
 {
     if (index < 0 || index >= m_staged.deviceOverrides.size()) {
         return;
     }
-    InputState next = m_staged;
+    PointerState next = m_staged;
     QJsonObject entry = next.deviceOverrides.at(index).toObject();
     for (auto it = fields.constBegin(); it != fields.constEnd(); ++it) {
         const QString& key = it.key();
@@ -877,67 +975,57 @@ void InputPageController::updateDeviceOverride(int index, const QVariantMap& fie
     setStaged(next);
 }
 
-void InputPageController::removeDeviceOverride(int index)
+void PointerPageController::removeDeviceOverride(int index)
 {
     if (index < 0 || index >= m_staged.deviceOverrides.size()) {
         return;
     }
-    InputState next = m_staged;
+    PointerState next = m_staged;
     next.deviceOverrides.removeAt(index);
     setStaged(next);
 }
 
-int InputPageController::minFfmDelayMs() const noexcept
-{
-    return kMinFfmDelayMs;
-}
-
-int InputPageController::maxFfmDelayMs() const noexcept
-{
-    return kMaxFfmDelayMs;
-}
-
-int InputPageController::minAccelSpeedPercent() const noexcept
+int PointerPageController::minAccelSpeedPercent() const noexcept
 {
     return static_cast<int>(std::lround(kMinAccelSpeed * 100.0));
 }
 
-int InputPageController::maxAccelSpeedPercent() const noexcept
+int PointerPageController::maxAccelSpeedPercent() const noexcept
 {
     return static_cast<int>(std::lround(kMaxAccelSpeed * 100.0));
 }
 
-int InputPageController::minScrollFactorPercent() const noexcept
+int PointerPageController::minScrollFactorPercent() const noexcept
 {
     return static_cast<int>(std::lround(kMinScrollFactor * 100.0));
 }
 
-int InputPageController::maxScrollFactorPercent() const noexcept
+int PointerPageController::maxScrollFactorPercent() const noexcept
 {
     return static_cast<int>(std::lround(kMaxScrollFactor * 100.0));
 }
 
-int InputPageController::minTabletPressureGammaPercent() const noexcept
+int PointerPageController::minTabletPressureGammaPercent() const noexcept
 {
     return static_cast<int>(std::lround(kMinTabletPressureGamma * 100.0));
 }
 
-int InputPageController::maxTabletPressureGammaPercent() const noexcept
+int PointerPageController::maxTabletPressureGammaPercent() const noexcept
 {
     return static_cast<int>(std::lround(kMaxTabletPressureGamma * 100.0));
 }
 
-bool InputPageController::isDirty() const
+bool PointerPageController::isDirty() const
 {
     return m_dirty;
 }
 
-bool InputPageController::supportsReset() const
+bool PointerPageController::supportsReset() const
 {
     return true;
 }
 
-void InputPageController::apply()
+void PointerPageController::apply()
 {
     if (!m_dirty) {
         Q_EMIT applyResult(true, QString());
@@ -949,15 +1037,8 @@ void InputPageController::apply()
     }
 
     QString err;
-    const auto write = [this](const InputState& state, QJsonObject& obj) {
-        obj.insert(QLatin1String("focusPolicy"), state.focusPolicy);
-        obj.insert(QLatin1String("raiseOnClick"), state.raiseOnClick);
-        obj.insert(QLatin1String("raiseOnFocus"), state.raiseOnFocus);
-        obj.insert(QLatin1String("warpMouseToFocus"), state.warpMouseToFocus);
-        obj.insert(QLatin1String("focusFollowsMouseDelayMs"), state.focusFollowsMouseDelayMs);
-        obj.insert(QLatin1String("focusFollowsMouseMaxScrollAmount"), state.focusFollowsMouseMaxScrollAmount);
+    const auto write = [this](const PointerState& state, QJsonObject& obj) {
         obj.insert(QLatin1String("middleClickPaste"), state.middleClickPaste);
-        obj.insert(QLatin1String("focusStealingPrevention"), state.focusStealingPrevention);
 
         QJsonObject mo = obj.value(QLatin1String("mouse")).toObject();
         mo.insert(QLatin1String("accelSpeed"), state.mouseAccelSpeed);
@@ -1047,9 +1128,9 @@ void InputPageController::apply()
     Q_EMIT applyResult(true, QString());
 }
 
-void InputPageController::discard()
+void PointerPageController::discard()
 {
-    InputState reloaded;
+    PointerState reloaded;
     QString err;
     if (!loadFromStore(reloaded, err)) {
         Q_EMIT discardResult(false, err);
@@ -1060,14 +1141,14 @@ void InputPageController::discard()
     Q_EMIT discardResult(true, QString());
 }
 
-void InputPageController::resetToDefaults()
+void PointerPageController::resetToDefaults()
 {
-    setStaged(InputState{});
+    setStaged(PointerState{});
 }
 
-bool InputPageController::loadFromStore(InputState& outState, QString& errorOut) const
+bool PointerPageController::loadFromStore(PointerState& outState, QString& errorOut) const
 {
-    outState = InputState{};
+    outState = PointerState{};
     if (!m_store) {
         errorOut = QCoreApplication::translate("phosphor", "Configuration store is unavailable.");
         return false;
@@ -1076,32 +1157,8 @@ bool InputPageController::loadFromStore(InputState& outState, QString& errorOut)
     if (!m_store->readSectionObject(QStringLiteral("input"), obj, errorOut)) {
         return false;
     }
-    if (obj.contains(QLatin1String("focusPolicy"))) {
-        outState.focusPolicy = normalizeFocusPolicy(obj.value(QLatin1String("focusPolicy")).toString());
-    }
-    if (obj.contains(QLatin1String("raiseOnClick"))) {
-        outState.raiseOnClick = obj.value(QLatin1String("raiseOnClick")).toBool(true);
-    }
-    if (obj.contains(QLatin1String("raiseOnFocus"))) {
-        outState.raiseOnFocus = obj.value(QLatin1String("raiseOnFocus")).toBool(false);
-    }
-    if (obj.contains(QLatin1String("warpMouseToFocus"))) {
-        outState.warpMouseToFocus = obj.value(QLatin1String("warpMouseToFocus")).toBool(false);
-    }
-    if (obj.contains(QLatin1String("focusFollowsMouseDelayMs"))) {
-        outState.focusFollowsMouseDelayMs =
-            wholeNumber(obj.value(QLatin1String("focusFollowsMouseDelayMs")), kMinFfmDelayMs, kMaxFfmDelayMs, 0);
-    }
-    if (obj.contains(QLatin1String("focusFollowsMouseMaxScrollAmount"))) {
-        outState.focusFollowsMouseMaxScrollAmount = clampFinite(
-            obj.value(QLatin1String("focusFollowsMouseMaxScrollAmount")).toDouble(0.0), 0.0, kMaxFfmScrollAmount, 0.0);
-    }
     if (obj.contains(QLatin1String("middleClickPaste"))) {
         outState.middleClickPaste = obj.value(QLatin1String("middleClickPaste")).toBool(true);
-    }
-    if (obj.contains(QLatin1String("focusStealingPrevention"))) {
-        outState.focusStealingPrevention =
-            normalizeFocusStealingPrevention(obj.value(QLatin1String("focusStealingPrevention")).toString());
     }
     if (obj.value(QLatin1String("mouse")).isObject()) {
         const QJsonObject mo = obj.value(QLatin1String("mouse")).toObject();
@@ -1204,38 +1261,7 @@ bool InputPageController::loadFromStore(InputState& outState, QString& errorOut)
     return true;
 }
 
-QString InputPageController::normalizeFocusPolicy(const QString& policy)
-{
-    const QString lower = policy.trimmed().toLower();
-    if (lower == QLatin1String("follow-mouse") || lower == QLatin1String("follow_mouse")
-        || lower == QLatin1String("focus-follows-mouse")) {
-        return QStringLiteral("follow-mouse");
-    }
-    if (lower == QLatin1String("sloppy")) {
-        return lower;
-    }
-    return QStringLiteral("click");
-}
-
-QString InputPageController::normalizeFocusStealingPrevention(const QString& level)
-{
-    const QString lower = level.trimmed().toLower();
-    if (lower == QLatin1String("none") || lower == QLatin1String("off")) {
-        return QStringLiteral("none");
-    }
-    if (lower == QLatin1String("low")) {
-        return lower;
-    }
-    if (lower == QLatin1String("medium") || lower == QLatin1String("normal")) {
-        return QStringLiteral("medium");
-    }
-    if (lower == QLatin1String("high") || lower == QLatin1String("extreme")) {
-        return lower;
-    }
-    return QStringLiteral("low");
-}
-
-QString InputPageController::normalizeAccelProfile(const QString& profile)
+QString PointerPageController::normalizeAccelProfile(const QString& profile)
 {
     const QString lower = profile.trimmed().toLower();
     if (lower == QLatin1String("flat")) {
@@ -1244,7 +1270,7 @@ QString InputPageController::normalizeAccelProfile(const QString& profile)
     return QStringLiteral("adaptive");
 }
 
-QString InputPageController::normalizeScrollMethod(const QString& method, const QString& fallback)
+QString PointerPageController::normalizeScrollMethod(const QString& method, const QString& fallback)
 {
     const QString lower = method.trimmed().toLower();
     if (lower == QLatin1String("two-finger") || lower == QLatin1String("two_finger") || lower == QLatin1String("2fg")) {
@@ -1263,7 +1289,7 @@ QString InputPageController::normalizeScrollMethod(const QString& method, const 
     return fallback;
 }
 
-QString InputPageController::normalizeClickMethod(const QString& method)
+QString PointerPageController::normalizeClickMethod(const QString& method)
 {
     const QString lower = method.trimmed().toLower();
     if (lower == QLatin1String("clickfinger") || lower == QLatin1String("click-finger")) {
@@ -1275,7 +1301,7 @@ QString InputPageController::normalizeClickMethod(const QString& method)
     return QStringLiteral("button-areas");
 }
 
-QString InputPageController::normalizeTapButtonMap(const QString& map)
+QString PointerPageController::normalizeTapButtonMap(const QString& map)
 {
     const QString lower = map.trimmed().toLower();
     if (lower == QLatin1String("lmr")) {
@@ -1284,7 +1310,7 @@ QString InputPageController::normalizeTapButtonMap(const QString& map)
     return QStringLiteral("lrm");
 }
 
-QString InputPageController::normalizeSendEventsMode(const QString& mode)
+QString PointerPageController::normalizeSendEventsMode(const QString& mode)
 {
     const QString lower = mode.trimmed().toLower();
     if (lower == QLatin1String("disabled") || lower == QLatin1String("off")) {
@@ -1296,7 +1322,7 @@ QString InputPageController::normalizeSendEventsMode(const QString& mode)
     return QStringLiteral("enabled");
 }
 
-void InputPageController::setStaged(const InputState& next)
+void PointerPageController::setStaged(const PointerState& next)
 {
     if (m_staged == next) {
         updateDirty();
@@ -1311,7 +1337,7 @@ void InputPageController::setStaged(const InputState& next)
     }
 }
 
-void InputPageController::updateDirty()
+void PointerPageController::updateDirty()
 {
     const bool nextDirty = !(m_staged == m_saved);
     if (m_dirty == nextDirty) {

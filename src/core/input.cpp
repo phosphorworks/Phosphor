@@ -1263,6 +1263,10 @@ InputDeviceOverride inputDeviceSettings(const InputDeviceConfigs& configs, std::
             settings.calibrationMatrix = rule.calibrationMatrix;
         }
     }
+    // The middle button of a trackpoint with no scroll button does a middle click.
+    if (type == "trackpoint" && settings.scrollMethod == ScrollMethod::OnButtonDown && settings.scrollButton == 0U) {
+        settings.scrollMethod = ScrollMethod::None;
+    }
     return settings;
 }
 

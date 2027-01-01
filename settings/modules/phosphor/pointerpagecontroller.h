@@ -3,11 +3,15 @@
 
 #pragma once
 
+#include "pointerlookdomain.h"
+
 #include <PhosphorControl/PageController.h>
 
 #include <QJsonArray>
+#include <QList>
 #include <QPointer>
 #include <QString>
+#include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
 
@@ -17,25 +21,15 @@ class PhosphorConfigStore;
 class PhosphorIpcBridge;
 
 /**
- * Controller for the Input page (`phosphor:input`), editing the `input`
- * section of Phosphor's config.json (window focus, mouse,
- * touchpad, trackpoint, tablet, touch, and per-device overrides).
+ * Controller for the page Pointer (`phosphor:pointer`): the settings of the mouse, touchpad, trackpoint, tablet and
+ * touchscreen in the `input` section of config.json, and the settings for one device (`input.devices`).
  */
-class InputPageController final : public PhosphorControl::PageController
+class PointerPageController final : public PhosphorControl::PageController
 {
     Q_OBJECT
-    // Window focus & pointer
-    Q_PROPERTY(QString focusPolicy READ focusPolicy WRITE setFocusPolicy NOTIFY valuesChanged)
-    Q_PROPERTY(bool raiseOnClick READ raiseOnClick WRITE setRaiseOnClick NOTIFY valuesChanged)
-    Q_PROPERTY(bool raiseOnFocus READ raiseOnFocus WRITE setRaiseOnFocus NOTIFY valuesChanged)
-    Q_PROPERTY(bool warpMouseToFocus READ warpMouseToFocus WRITE setWarpMouseToFocus NOTIFY valuesChanged)
-    Q_PROPERTY(int focusFollowsMouseDelayMs READ focusFollowsMouseDelayMs WRITE setFocusFollowsMouseDelayMs NOTIFY
-                   valuesChanged)
-    Q_PROPERTY(double focusFollowsMouseMaxScrollAmount READ focusFollowsMouseMaxScrollAmount WRITE
-                   setFocusFollowsMouseMaxScrollAmount NOTIFY valuesChanged)
+    // Tab Look
+    Q_PROPERTY(Phosphor::ControlModule::PointerLookDomain* look READ look CONSTANT)
     Q_PROPERTY(bool middleClickPaste READ middleClickPaste WRITE setMiddleClickPaste NOTIFY valuesChanged)
-    Q_PROPERTY(QString focusStealingPrevention READ focusStealingPrevention WRITE setFocusStealingPrevention NOTIFY
-                   valuesChanged)
 
     // Mouse
     Q_PROPERTY(double mouseAccelSpeed READ mouseAccelSpeed WRITE setMouseAccelSpeed NOTIFY valuesChanged)
@@ -44,15 +38,19 @@ class InputPageController final : public PhosphorControl::PageController
     Q_PROPERTY(bool mouseLeftHanded READ mouseLeftHanded WRITE setMouseLeftHanded NOTIFY valuesChanged)
     Q_PROPERTY(bool mouseMiddleEmulation READ mouseMiddleEmulation WRITE setMouseMiddleEmulation NOTIFY valuesChanged)
     Q_PROPERTY(double mouseScrollFactor READ mouseScrollFactor WRITE setMouseScrollFactor NOTIFY valuesChanged)
-    Q_PROPERTY(QString mouseScrollMethod READ mouseScrollMethod WRITE setMouseScrollMethod NOTIFY valuesChanged)
-    Q_PROPERTY(int mouseScrollButton READ mouseScrollButton WRITE setMouseScrollButton NOTIFY valuesChanged)
     Q_PROPERTY(
         bool mouseScrollButtonLock READ mouseScrollButtonLock WRITE setMouseScrollButtonLock NOTIFY valuesChanged)
 
+    /// The button that scrolls while it is down: `none`, `middle`, `back` or `forward`. The file can have something
+    /// else: `default` for the button that the device gives, the number of a button, or another method.
+    Q_PROPERTY(QString mouseScrollWith READ mouseScrollWith WRITE setMouseScrollWith NOTIFY valuesChanged)
+    Q_PROPERTY(
+        QString trackpointScrollWith READ trackpointScrollWith WRITE setTrackpointScrollWith NOTIFY valuesChanged)
+
     // Touchpad
+    /// `off`, `on` or `lock`
+    Q_PROPERTY(QString touchpadTapDrag READ touchpadTapDrag WRITE setTouchpadTapDrag NOTIFY valuesChanged)
     Q_PROPERTY(bool touchpadTapToClick READ touchpadTapToClick WRITE setTouchpadTapToClick NOTIFY valuesChanged)
-    Q_PROPERTY(bool touchpadTapAndDrag READ touchpadTapAndDrag WRITE setTouchpadTapAndDrag NOTIFY valuesChanged)
-    Q_PROPERTY(bool touchpadTapDragLock READ touchpadTapDragLock WRITE setTouchpadTapDragLock NOTIFY valuesChanged)
     Q_PROPERTY(
         QString touchpadTapButtonMap READ touchpadTapButtonMap WRITE setTouchpadTapButtonMap NOTIFY valuesChanged)
     Q_PROPERTY(
@@ -80,8 +78,6 @@ class InputPageController final : public PhosphorControl::PageController
         bool trackpointNaturalScroll READ trackpointNaturalScroll WRITE setTrackpointNaturalScroll NOTIFY valuesChanged)
     Q_PROPERTY(
         double trackpointScrollFactor READ trackpointScrollFactor WRITE setTrackpointScrollFactor NOTIFY valuesChanged)
-    Q_PROPERTY(
-        int trackpointScrollButton READ trackpointScrollButton WRITE setTrackpointScrollButton NOTIFY valuesChanged)
     Q_PROPERTY(bool trackpointScrollButtonLock READ trackpointScrollButtonLock WRITE setTrackpointScrollButtonLock
                    NOTIFY valuesChanged)
     Q_PROPERTY(QString tabletOutputName READ tabletOutputName WRITE setTabletOutputName NOTIFY valuesChanged)
@@ -98,13 +94,20 @@ class InputPageController final : public PhosphorControl::PageController
     Q_PROPERTY(double tabletPressureGamma READ tabletPressureGamma WRITE setTabletPressureGamma NOTIFY valuesChanged)
     Q_PROPERTY(QString touchOutputName READ touchOutputName WRITE setTouchOutputName NOTIFY valuesChanged)
 
-    // Connected devices & per-device overrides
-    Q_PROPERTY(QVariantList connectedDevices READ connectedDevices NOTIFY connectedDevicesChanged)
+    /// The devices that Phosphor has are all of another type than mouse, touchpad or trackpoint.
+    Q_PROPERTY(bool hasNoDevice READ hasNoDevice NOTIFY devicesChanged)
+    /// The names of the connected devices that `deviceOverrides` does not name. Settings for a part of a name can
+    /// apply to a device of this list, and its own settings then go over them.
+    Q_PROPERTY(QStringList otherDevices READ otherDevices NOTIFY devicesChanged)
+    /// The settings for one device, as the file has them
     Q_PROPERTY(QVariantList deviceOverrides READ deviceOverrides NOTIFY deviceOverridesChanged)
+    /// The names of the connected screens
+    Q_PROPERTY(QStringList screens READ screens NOTIFY screensChanged)
+
+    /// The defaults of the settings, by the names of the properties
+    Q_PROPERTY(QVariantMap defaults READ defaults CONSTANT)
 
     // Bounds
-    Q_PROPERTY(int minFfmDelayMs READ minFfmDelayMs CONSTANT)
-    Q_PROPERTY(int maxFfmDelayMs READ maxFfmDelayMs CONSTANT)
     Q_PROPERTY(int minAccelSpeedPercent READ minAccelSpeedPercent CONSTANT)
     Q_PROPERTY(int maxAccelSpeedPercent READ maxAccelSpeedPercent CONSTANT)
     Q_PROPERTY(int minScrollFactorPercent READ minScrollFactorPercent CONSTANT)
@@ -113,26 +116,14 @@ class InputPageController final : public PhosphorControl::PageController
     Q_PROPERTY(int maxTabletPressureGammaPercent READ maxTabletPressureGammaPercent CONSTANT)
 
 public:
-    InputPageController(const QString& id, PhosphorConfigStore* store, QObject* parent = nullptr);
-    InputPageController(const QString& id, PhosphorConfigStore* store, PhosphorIpcBridge* ipc,
-                        QObject* parent = nullptr);
+    PointerPageController(const QString& id, PhosphorConfigStore* store, PhosphorIpcBridge* ipc = nullptr,
+                          QObject* parent = nullptr);
 
-    [[nodiscard]] QString focusPolicy() const;
-    void setFocusPolicy(const QString& policy);
-    [[nodiscard]] bool raiseOnClick() const noexcept;
-    void setRaiseOnClick(bool enabled);
-    [[nodiscard]] bool raiseOnFocus() const noexcept;
-    void setRaiseOnFocus(bool enabled);
-    [[nodiscard]] bool warpMouseToFocus() const noexcept;
-    void setWarpMouseToFocus(bool enabled);
-    [[nodiscard]] int focusFollowsMouseDelayMs() const noexcept;
-    void setFocusFollowsMouseDelayMs(int delayMs);
-    [[nodiscard]] double focusFollowsMouseMaxScrollAmount() const noexcept;
-    void setFocusFollowsMouseMaxScrollAmount(double amount);
+    /// The pointer itself, which has a section of its own in the file
+    [[nodiscard]] PointerLookDomain* look() const noexcept;
+
     [[nodiscard]] bool middleClickPaste() const noexcept;
     void setMiddleClickPaste(bool enabled);
-    [[nodiscard]] QString focusStealingPrevention() const;
-    void setFocusStealingPrevention(const QString& level);
 
     [[nodiscard]] double mouseAccelSpeed() const noexcept;
     void setMouseAccelSpeed(double speed);
@@ -150,6 +141,8 @@ public:
     void setMouseScrollMethod(const QString& method);
     [[nodiscard]] int mouseScrollButton() const noexcept;
     void setMouseScrollButton(int button);
+    [[nodiscard]] QString mouseScrollWith() const;
+    void setMouseScrollWith(const QString& button);
     [[nodiscard]] bool mouseScrollButtonLock() const noexcept;
     void setMouseScrollButtonLock(bool enabled);
 
@@ -159,6 +152,8 @@ public:
     void setTouchpadTapAndDrag(bool enabled);
     [[nodiscard]] bool touchpadTapDragLock() const noexcept;
     void setTouchpadTapDragLock(bool enabled);
+    [[nodiscard]] QString touchpadTapDrag() const;
+    void setTouchpadTapDrag(const QString& mode);
     [[nodiscard]] QString touchpadTapButtonMap() const;
     void setTouchpadTapButtonMap(const QString& map);
     [[nodiscard]] bool touchpadNaturalScroll() const noexcept;
@@ -192,6 +187,8 @@ public:
     void setTrackpointScrollFactor(double factor);
     [[nodiscard]] int trackpointScrollButton() const noexcept;
     void setTrackpointScrollButton(int button);
+    [[nodiscard]] QString trackpointScrollWith() const;
+    void setTrackpointScrollWith(const QString& button);
     [[nodiscard]] bool trackpointScrollButtonLock() const noexcept;
     void setTrackpointScrollButtonLock(bool enabled);
 
@@ -220,16 +217,16 @@ public:
     [[nodiscard]] QString touchOutputName() const;
     void setTouchOutputName(const QString& name);
 
-    [[nodiscard]] QVariantList connectedDevices() const;
+    [[nodiscard]] bool hasNoDevice() const;
+    [[nodiscard]] QStringList otherDevices() const;
     [[nodiscard]] QVariantList deviceOverrides() const;
+    [[nodiscard]] QStringList screens() const;
+    [[nodiscard]] QVariantMap defaults() const;
 
-    Q_INVOKABLE void refreshDevices();
     Q_INVOKABLE void addDeviceOverride(const QString& matchName);
     Q_INVOKABLE void updateDeviceOverride(int index, const QVariantMap& fields);
     Q_INVOKABLE void removeDeviceOverride(int index);
 
-    [[nodiscard]] int minFfmDelayMs() const noexcept;
-    [[nodiscard]] int maxFfmDelayMs() const noexcept;
     [[nodiscard]] int minAccelSpeedPercent() const noexcept;
     [[nodiscard]] int maxAccelSpeedPercent() const noexcept;
     [[nodiscard]] int minScrollFactorPercent() const noexcept;
@@ -247,20 +244,14 @@ public Q_SLOTS:
 
 Q_SIGNALS:
     void valuesChanged();
-    void connectedDevicesChanged();
+    void devicesChanged();
+    void screensChanged();
     void deviceOverridesChanged();
 
 private:
-    struct InputState
+    struct PointerState
     {
-        QString focusPolicy = QStringLiteral("click");
-        bool raiseOnClick = true;
-        bool raiseOnFocus = false;
-        bool warpMouseToFocus = false;
-        int focusFollowsMouseDelayMs = 0;
-        double focusFollowsMouseMaxScrollAmount = 0.0;
         bool middleClickPaste = true;
-        QString focusStealingPrevention = QStringLiteral("low");
 
         double mouseAccelSpeed = 0.0;
         QString mouseAccelProfile = QStringLiteral("adaptive");
@@ -309,32 +300,40 @@ private:
 
         QJsonArray deviceOverrides;
 
-        [[nodiscard]] bool mouseEqual(const InputState& other) const noexcept;
-        [[nodiscard]] bool touchpadEqual(const InputState& other) const noexcept;
-        [[nodiscard]] bool trackpointEqual(const InputState& other) const noexcept;
-        [[nodiscard]] bool tabletEqual(const InputState& other) const noexcept;
-        [[nodiscard]] bool touchEqual(const InputState& other) const noexcept;
-        [[nodiscard]] bool operator==(const InputState& other) const noexcept;
+        [[nodiscard]] bool mouseEqual(const PointerState& other) const noexcept;
+        [[nodiscard]] bool touchpadEqual(const PointerState& other) const noexcept;
+        [[nodiscard]] bool trackpointEqual(const PointerState& other) const noexcept;
+        [[nodiscard]] bool tabletEqual(const PointerState& other) const noexcept;
+        [[nodiscard]] bool touchEqual(const PointerState& other) const noexcept;
+        [[nodiscard]] bool operator==(const PointerState& other) const noexcept;
     };
 
-    void initController();
-    [[nodiscard]] bool loadFromStore(InputState& outState, QString& errorOut) const;
-    [[nodiscard]] static QString normalizeFocusPolicy(const QString& policy);
-    [[nodiscard]] static QString normalizeFocusStealingPrevention(const QString& level);
+    /// The connected mice, touchpads and trackpoints
+    [[nodiscard]] QList<QVariantMap> pointerDevices() const;
+    void refreshDevices();
+    void refreshScreens();
+    void setScreens(const QStringList& screens);
+    void forgetDevices();
+    [[nodiscard]] bool loadFromStore(PointerState& outState, QString& errorOut) const;
     [[nodiscard]] static QString normalizeAccelProfile(const QString& profile);
     [[nodiscard]] static QString normalizeScrollMethod(const QString& method, const QString& fallback);
     [[nodiscard]] static QString normalizeClickMethod(const QString& method);
     [[nodiscard]] static QString normalizeTapButtonMap(const QString& map);
     [[nodiscard]] static QString normalizeSendEventsMode(const QString& mode);
-    void setStaged(const InputState& next);
+    void setStaged(const PointerState& next);
     void updateDirty();
 
     QPointer<PhosphorConfigStore> m_store;
     QPointer<PhosphorIpcBridge> m_ipc;
-    InputState m_saved;
-    InputState m_staged;
+    PointerState m_saved;
+    PointerState m_staged;
+    PointerLookDomain* m_look = nullptr;
+    QVariantMap m_defaults;
+    /// Empty while Phosphor gives no devices
     QVariantList m_connectedDevices;
     quint64 m_devicesRefreshGen = 0;
+    QStringList m_screens;
+    quint64 m_screensRefreshGen = 0;
     bool m_dirty = false;
 };
 

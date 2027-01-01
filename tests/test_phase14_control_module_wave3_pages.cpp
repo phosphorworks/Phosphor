@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <bindspagecontroller.h>
-#include <inputpagecontroller.h>
+#include <focuspagecontroller.h>
 #include <outputspagecontroller.h>
 #include <phosphorconfigstore.h>
 #include <phosphoripcbridge.h>
+#include <pointerlookdomain.h>
+#include <pointerpagecontroller.h>
 
 #include <PhosphorControl/ApplicationController.h>
 #include <PhosphorIpc/IpcRouter.h>
@@ -335,11 +337,21 @@ class MockInputTarget final : public QObject
 
 public:
     QVariantList deviceList;
+    QStringList themeList{QStringLiteral("Breeze"), QStringLiteral("Phosphor")};
 
     Q_INVOKABLE QVariantList devices() const
     {
         return deviceList;
     }
+
+    Q_INVOKABLE QStringList cursorThemes() const
+    {
+        return themeList;
+    }
+
+Q_SIGNALS:
+    void deviceAdded();
+    void deviceRemoved();
 };
 
 class MockDummyTarget final : public QObject
@@ -473,6 +485,16 @@ QVariantList realisticMockOutputs()
             {QStringLiteral("modes"), hdmiModes},
         },
     };
+}
+
+QVariantList mockPointerDevices()
+{
+    const auto device = [](const char* name, const char* type) {
+        return QVariantMap{{QStringLiteral("name"), QString::fromLatin1(name)},
+                           {QStringLiteral("type"), QString::fromLatin1(type)}};
+    };
+    return {device("Sample Trackball", "mouse"), device("Sample Keyboard", "keyboard"), device("Sample Mouse", "mouse"),
+            device("Sample Touchpad", "touchpad")};
 }
 
 struct PageHost
@@ -625,18 +647,30 @@ struct PageHost
         }
     }
 
-    void captureShots(const QString& pageKey, const QString& dirPath)
+    /// Pictures of the page in both color schemes. @p listName is a list that is open on them.
+    void captureShots(const QString& pageKey, const QString& dirPath, int height = 760, const QString& listName = {})
     {
         QDir dir(dirPath);
         QVERIFY(dir.mkpath(QStringLiteral(".")));
 
-        window->resize(920, 760);
+        window->resize(920, height);
         QTRY_VERIFY(std::abs(page->width() - (920 - 48)) < 2.0);
         page->setProperty("contentY", 0.0);
         QVERIFY(QMetaObject::invokeMethod(page, "_cancelRevealHighlight"));
         window->contentItem()->forceActiveFocus();
+        QObject* popup = nullptr;
+        if (!listName.isEmpty()) {
+            QQuickItem* const list = findQuickItem(window->contentItem(), listName);
+            QVERIFY2(list, qPrintable(listName));
+            popup = list->property("popup").value<QObject*>();
+            QVERIFY(popup);
+            QVERIFY(QMetaObject::invokeMethod(popup, "open"));
+            QTRY_VERIFY(popup->property("opened").toBool());
+        }
 
-        for (const QString& scheme : {QStringLiteral("dark"), QStringLiteral("light")}) {
+        // The scheme is dark here, so the light one first paints the whole window again. The software renderer of Qt
+        // leaves old pixels of a Shape in a clipped Flickable that scrolls after a resize.
+        for (const QString& scheme : {QStringLiteral("light"), QStringLiteral("dark")}) {
             theme->setProperty("scheme", scheme);
             QTRY_COMPARE(theme->property("dark").toBool(), scheme == QLatin1String("dark"));
             QTRY_COMPARE(window->color(), theme->property("surface").value<QColor>());
@@ -644,13 +678,26 @@ struct PageHost
             QSignalSpy frameSwapped(window.get(), &QQuickWindow::afterSynchronizing);
             window->requestUpdate();
             QTRY_VERIFY(frameSwapped.count() >= 1);
-            const QImage img = window->grabWindow();
+            // Colors and the mark of the tab move for a short time. The picture is ready when it stays the same.
+            QImage img = window->grabWindow();
+            int same = 0;
+            for (int step = 0; step < 50 && same < 3; ++step) {
+                QTest::qWait(100);
+                const QImage next = window->grabWindow();
+                same = next == img ? same + 1 : 0;
+                img = next;
+            }
+            QCOMPARE(same, 3);
             QVERIFY(!img.isNull());
             const QString outPath = dir.filePath(QStringLiteral("%1-%2.png").arg(pageKey, scheme));
             QVERIFY2(img.save(outPath), qPrintable(QStringLiteral("Failed to save screenshot: %1").arg(outPath)));
         }
         theme->setProperty("scheme", QStringLiteral("dark"));
         QTRY_COMPARE(theme->property("dark").toBool(), true);
+        if (popup) {
+            QVERIFY(QMetaObject::invokeMethod(popup, "close"));
+            QTRY_VERIFY(!popup->property("visible").toBool());
+        }
     }
 
     void verifyNoWarnings()
@@ -729,9 +776,11 @@ private Q_SLOTS:
     void sourcePurity()
     {
         const QStringList files = {
-            QStringLiteral("BindsPage.qml"),
-            QStringLiteral("InputPage.qml"),
-            QStringLiteral("OutputsPage.qml"),
+            QStringLiteral("BindsPage.qml"),        QStringLiteral("DeviceColumns.qml"),
+            QStringLiteral("FocusPage.qml"),        QStringLiteral("NumberField.qml"),
+            QStringLiteral("OutputsPage.qml"),      QStringLiteral("PointerDevicesTab.qml"),
+            QStringLiteral("PointerLookTab.qml"),   QStringLiteral("PointerPage.qml"),
+            QStringLiteral("PointerTabletTab.qml"),
         };
         const QRegularExpression hexColorRe(QStringLiteral(R"("#[0-9A-Fa-f]{3,8}")"));
         const QRegularExpression typedFnNoReturnRe(
@@ -874,22 +923,20 @@ private Q_SLOTS:
         host.verifyNoWarnings();
     }
 
-    void inputPage()
+    void focusPage()
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
-        InputPageController ctrl(QStringLiteral("phosphor:input"), &store);
+        FocusPageController ctrl(QStringLiteral("phosphor:focus"), &store);
         PhosphorControl::ApplicationController app;
-
         PageHost host;
-        host.load(QStringLiteral("InputPage.qml"), &ctrl, &app);
+        host.load(QStringLiteral("FocusPage.qml"), &ctrl, &app);
         if (QTest::currentTestFailed()) {
             return;
         }
-
-        const QStringList anchors = manifestAnchorsForPage(QStringLiteral("input"));
-        QCOMPARE(anchors.size(), 15);
+        const QStringList anchors = manifestAnchorsForPage(QStringLiteral("focus"));
+        QCOMPARE(anchors.size(), 6);
         host.verifyAnchors(anchors);
         if (QTest::currentTestFailed()) {
             return;
@@ -898,91 +945,364 @@ private Q_SLOTS:
         if (QTest::currentTestFailed()) {
             return;
         }
-        host.verifyCentered(520);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
+        const auto item = [&host](const char* name) {
+            return PageHost::findQuickItem(host.page, QString::fromLatin1(name));
+        };
 
-        auto* focusSeg = host.page->findChild<QQuickItem*>(QStringLiteral("focusPolicySegmented"));
-        auto* ffmSpin = host.page->findChild<QQuickItem*>(QStringLiteral("ffmDelaySpin"));
-        auto* outputField = host.page->findChild<QQuickItem*>(QStringLiteral("tabletOutputField"));
-        auto* mouseSpeedSlider = host.page->findChild<QQuickItem*>(QStringLiteral("mouseAccelSpeedSlider"));
-        auto* mouseProfileSeg = host.page->findChild<QQuickItem*>(QStringLiteral("mouseAccelProfileSegmented"));
-        auto* touchpadEventsCombo = host.page->findChild<QQuickItem*>(QStringLiteral("touchpadSendEventsCombo"));
-        auto* tabletRelSwitch = host.page->findChild<QQuickItem*>(QStringLiteral("tabletRelativeModeSwitch"));
-        auto* areaXRow = host.page->findChild<QQuickItem*>(QStringLiteral("rowTabletAreaX"));
-        auto* areaWidthSpin = host.page->findChild<QQuickItem*>(QStringLiteral("tabletAreaWidthSpin"));
-        auto* overrideField = host.page->findChild<QQuickItem*>(QStringLiteral("newOverrideNameField"));
-        auto* addOverrideBtn = host.page->findChild<QQuickItem*>(QStringLiteral("addDeviceOverrideButton"));
-        QVERIFY(focusSeg && ffmSpin && outputField && mouseSpeedSlider && mouseProfileSeg && touchpadEventsCombo
-                && tabletRelSwitch && areaXRow && areaWidthSpin && overrideField && addOverrideBtn);
+        QQuickItem* const policy = item("focusPolicyControl");
+        QVERIFY(policy);
+        QVERIFY(QMetaObject::invokeMethod(policy, "_step", Q_ARG(int, 1)));
+        QCOMPARE(ctrl.focusPolicy(), QStringLiteral("follow-mouse"));
+        QQuickItem* const raise = item("raiseOnClickControl");
+        QVERIFY(raise);
+        raise->setProperty("checked", false);
+        QVERIFY(QMetaObject::invokeMethod(raise, "toggled"));
+        QVERIFY(!ctrl.raiseOnClick());
+        ctrl.setRaiseOnClick(true);
+        QCOMPARE(raise->property("checked").toBool(), true);
+        QQuickItem* const stealing = item("focusStealingPreventionControl");
+        QVERIFY(stealing);
+        QCOMPARE(stealing->property("displayText").toString(), QStringLiteral("Low"));
+        QVERIFY(QMetaObject::invokeMethod(stealing, "activated", Q_ARG(int, 3)));
+        QCOMPARE(ctrl.focusStealingPrevention(), QStringLiteral("high"));
 
-        verifyRightAlignedWiderPopup(touchpadEventsCombo);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-
-        // Interactive segmented + slider + combo updates.
-        QVERIFY(QMetaObject::invokeMethod(focusSeg, "_step", Q_ARG(int, 1)));
-        QTRY_COMPARE(ctrl.focusPolicy(), QStringLiteral("follow-mouse"));
-
-        mouseSpeedSlider->setProperty("value", 35.0);
-        QVERIFY(QMetaObject::invokeMethod(mouseSpeedSlider, "moved"));
-        QTRY_VERIFY(std::abs(ctrl.mouseAccelSpeed() - 0.35) < 0.01);
-
-        QVERIFY(QMetaObject::invokeMethod(mouseProfileSeg, "_step", Q_ARG(int, 1)));
-        QTRY_COMPARE(ctrl.mouseAccelProfile(), QStringLiteral("flat"));
-
-        // Tablet relative mode hides tablet area rows; toggling off shows them again.
-        QCOMPARE(areaXRow->isVisible(), true);
-        tabletRelSwitch->setProperty("checked", true);
-        QVERIFY(QMetaObject::invokeMethod(tabletRelSwitch, "toggled"));
-        QTRY_COMPARE(areaXRow->isVisible(), false);
-        tabletRelSwitch->setProperty("checked", false);
-        QVERIFY(QMetaObject::invokeMethod(tabletRelSwitch, "toggled"));
-        QTRY_COMPARE(areaXRow->isVisible(), true);
-
-        // Coupled tablet area clamping keeps areaWidthSpin synced.
-        ctrl.setTabletAreaX(40);
-        QTRY_COMPARE(ctrl.tabletAreaWidth(), 60);
-        QTRY_COMPARE(areaWidthSpin->property("value").toInt(), 60);
-
-        // Add per-device override via TextField + Button.
-        overrideField->setProperty("text", QStringLiteral("Logitech MX Master 3S"));
-        QVERIFY(QMetaObject::invokeMethod(overrideField, "textEdited"));
-        QTRY_COMPARE(addOverrideBtn->isEnabled(), true);
-        QVERIFY(QMetaObject::invokeMethod(addOverrideBtn, "clicked"));
-        QTRY_COMPARE(ctrl.deviceOverrides().size(), 1);
-        QCOMPARE(overrideField->property("text").toString(), QString());
-
-        // Focused SpinBox uncommitted text + focused TextField reset cleanly on discard() and keep reactive bindings.
-        QQuickItem* delayEditor = ffmSpin->property("contentItem").value<QQuickItem*>();
-        QVERIFY(delayEditor != nullptr);
-        ffmSpin->forceActiveFocus();
-        delayEditor->setProperty("text", QStringLiteral("188"));
-
-        outputField->forceActiveFocus();
-        outputField->setProperty("text", QStringLiteral("DP-1"));
-        QVERIFY(QMetaObject::invokeMethod(outputField, "textEdited"));
-        QTRY_COMPARE(ctrl.tabletOutputName(), QStringLiteral("DP-1"));
-
-        ctrl.discard();
-        QTRY_COMPARE(ctrl.focusFollowsMouseDelayMs(), 0);
-        QTRY_COMPARE(ffmSpin->property("value").toInt(), 0);
-        QTRY_COMPARE(delayEditor->property("text").toString(), QStringLiteral("0"));
-        QTRY_COMPARE(ctrl.tabletOutputName(), QString());
-        QTRY_COMPARE(outputField->property("text").toString(), QString());
-        QTRY_COMPARE(ctrl.deviceOverrides().size(), 0);
-        QTRY_COMPARE(focusSeg->property("value").toString(), QStringLiteral("click"));
-        QTRY_COMPARE(qRound(mouseSpeedSlider->property("value").toReal()), 0);
-
-        // Reactive SpinBox + TextField bindings remain alive after discard().
+        // The user types a delay. What is no delay goes when the user leaves the field, or discards the changes.
+        QQuickItem* const delay = item("focusFollowsMouseDelayMsControl");
+        QVERIFY(delay);
+        auto* const editor = delay->property("contentItem").value<QQuickItem*>();
+        QVERIFY(editor);
+        const auto type = [&host, editor](const QByteArray& text) {
+            editor->forceActiveFocus();
+            QVERIFY(QMetaObject::invokeMethod(editor, "selectAll"));
+            for (const char character : text) {
+                QTest::keyClick(host.window.get(), character);
+            }
+        };
+        type("150");
+        QTest::keyClick(host.window.get(), Qt::Key_Return);
+        QTRY_COMPARE(ctrl.focusFollowsMouseDelayMs(), 150);
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("150"));
+        type("3");
+        QTest::keyClick(host.window.get(), Qt::Key_Backspace);
+        QCOMPARE(editor->property("text").toString(), QString());
+        host.window->contentItem()->forceActiveFocus();
+        QTRY_COMPARE(editor->property("text").toString(), delay->property("displayText").toString());
         ctrl.setFocusFollowsMouseDelayMs(40);
-        QTRY_COMPARE(ffmSpin->property("value").toInt(), 40);
-        QTRY_COMPARE(delayEditor->property("text").toString(), QStringLiteral("40"));
-        ctrl.setTabletOutputName(QStringLiteral("DP-2"));
-        QTRY_COMPARE(outputField->property("text").toString(), QStringLiteral("DP-2"));
+        QTRY_COMPARE(editor->property("text").toString(), QStringLiteral("40"));
+        type("188");
+        ctrl.discard();
+        QCOMPARE(ctrl.focusFollowsMouseDelayMs(), 0);
+        QTRY_COMPARE(editor->property("text").toString(), QStringLiteral("0"));
+        QCOMPARE(ctrl.focusPolicy(), QStringLiteral("click"));
+        QCOMPARE(policy->property("value").toString(), QStringLiteral("click"));
+        host.verifyNoWarnings();
+    }
 
+    void pointerPageDevices()
+    {
+        MockIpcEnv ipcEnv;
+        ipcEnv.inputTarget.deviceList = mockPointerDevices();
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        QVERIFY(ipcEnv.start());
+        QTRY_VERIFY(ipcEnv.bridge->isConnected());
+        PointerPageController ctrl(QStringLiteral("phosphor:pointer"), &store, ipcEnv.bridge.get());
+        PhosphorControl::ApplicationController app;
+        PageHost host;
+        host.load(QStringLiteral("PointerPage.qml"), &ctrl, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        const QStringList anchors = manifestAnchorsForPage(QStringLiteral("pointer"));
+        QCOMPARE(anchors.size(), 32);
+        host.verifyAnchors(anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        // At the small width a row with its columns beside the text is a list of rows.
+        for (const int width : {520, 920}) {
+            host.verifyCentered(width);
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+        }
+        const auto item = [&host](const char* name) {
+            return PageHost::findQuickItem(host.page, QString::fromLatin1(name));
+        };
+        const auto reveal = [&host](const char* anchor) {
+            return QMetaObject::invokeMethod(host.page, "revealAnchor",
+                                             Q_ARG(QVariant, QVariant(QString::fromLatin1(anchor))));
+        };
+        QVERIFY(reveal("pointerSpeed"));
+        // No control goes into the column beside it.
+        for (const QString& setting :
+             {QStringLiteral("AccelSpeed"), QStringLiteral("AccelProfile"), QStringLiteral("ScrollWith")}) {
+            const QQuickItem* before = nullptr;
+            for (const QString& device :
+                 {QStringLiteral("mouse"), QStringLiteral("touchpad"), QStringLiteral("trackpoint")}) {
+                const QQuickItem* const control = PageHost::findQuickItem(host.page, device + setting);
+                if (!control) {
+                    continue;
+                }
+                QVERIFY2(!before || before->mapToScene({before->width(), 0}).x() <= control->mapToScene({0, 0}).x(),
+                         qPrintable(device + setting));
+                before = control;
+            }
+            QVERIFY(before);
+        }
+        QCOMPARE(item("pointerTabSlot")->property("currentTabId").toString(), QStringLiteral("devices"));
+
+        // Each column changes the setting of its device, and its reset button sets only this one back.
+        QTRY_VERIFY(item("mouseAccelSpeed"));
+        QQuickItem* const speed = item("trackpointAccelSpeed");
+        QVERIFY(speed && item("touchpadAccelSpeed"));
+        speed->setProperty("value", -35);
+        QVERIFY(QMetaObject::invokeMethod(speed, "valueModified"));
+        QCOMPARE(ctrl.trackpointAccelSpeed(), -0.35);
+        QCOMPARE(ctrl.mouseAccelSpeed(), 0.0);
+        QCOMPARE(item("trackpointAccelSpeed"), speed);
+        QQuickItem* const speedRow = item("pointerSpeedRow");
+        QVERIFY(speedRow);
+        const QVariantMap modified = speedRow->property("modifiedColumns").toMap();
+        QCOMPARE(modified.value(QStringLiteral("trackpoint")).toBool(), true);
+        QCOMPARE(modified.value(QStringLiteral("mouse")).toBool(), false);
+        QVERIFY(QMetaObject::invokeMethod(speedRow, "resetColumn", Q_ARG(QString, QStringLiteral("trackpoint"))));
+        QCOMPARE(ctrl.trackpointAccelSpeed(), 0.0);
+        QCOMPARE(speed->property("value").toInt(), 0);
+
+        QQuickItem* const natural = item("touchpadNaturalScroll");
+        QVERIFY(natural);
+        natural->setProperty("checked", true);
+        QVERIFY(QMetaObject::invokeMethod(natural, "toggled"));
+        QVERIFY(ctrl.touchpadNaturalScroll());
+        QVERIFY(!ctrl.mouseNaturalScroll());
+        ctrl.setTouchpadNaturalScroll(false);
+        QCOMPARE(natural->property("checked").toBool(), false);
+
+        QQuickItem* const button = item("mouseScrollWith");
+        QVERIFY(button);
+        QVERIFY(!item("touchpadScrollWith"));
+        QCOMPARE(button->property("displayText").toString(), QStringLiteral("None"));
+        QVERIFY(QMetaObject::invokeMethod(button, "activated", Q_ARG(int, 3)));
+        QCOMPARE(ctrl.mouseScrollWith(), QStringLiteral("forward"));
+        ctrl.setMouseScrollButton(0);
+        QCOMPARE(button->property("displayText").toString(), QStringLiteral("Automatic"));
+        ctrl.setMouseScrollButton(280);
+        QCOMPARE(button->property("displayText").toString(), QStringLiteral("280"));
+        ctrl.setMouseScrollMethod(QStringLiteral("edge"));
+        QCOMPARE(button->property("displayText").toString(), QStringLiteral("Edge"));
+
+        QQuickItem* const drag = item("touchpadTapDragControl");
+        QVERIFY(drag);
+        QVERIFY(QMetaObject::invokeMethod(drag, "_step", Q_ARG(int, 1)));
+        QCOMPARE(ctrl.touchpadTapDrag(), QStringLiteral("lock"));
+
+        // The list has the pointer devices. A device with settings of its own is not in it.
+        QTRY_COMPARE(ctrl.otherDevices().size(), 3);
+        QQuickItem* const name = item("deviceOverrideName");
+        QQuickItem* const add = item("deviceOverrideAdd");
+        QVERIFY(name && add);
+        QCOMPARE(name->property("displayText").toString(), QStringLiteral("Sample Trackball"));
+        QVERIFY(QMetaObject::invokeMethod(add, "clicked"));
+        QCOMPARE(ctrl.otherDevices(), (QStringList{QStringLiteral("Sample Mouse"), QStringLiteral("Sample Touchpad")}));
+        QVERIFY(QMetaObject::invokeMethod(name, "activated", Q_ARG(int, 1)));
+        QVERIFY(QMetaObject::invokeMethod(add, "clicked"));
+        QCOMPARE(name->property("displayText").toString(), QStringLiteral("Sample Mouse"));
+        add->forceActiveFocus();
+        QVERIFY(QMetaObject::invokeMethod(add, "clicked"));
+        QVERIFY(!add->isEnabled());
+        QVERIFY(!name->isEnabled());
+        QCOMPARE(name->property("displayText").toString(), QStringLiteral("None"));
+        QTRY_VERIFY(item("deviceOverrideRemove2"));
+        QTRY_VERIFY(item("deviceOverrideRemove2")->hasActiveFocus());
+        QCOMPARE(item("deviceOverride1")->property("text").toString(), QStringLiteral("Sample Touchpad"));
+
+        QQuickItem* const own = item("deviceOverrideNaturalScroll1");
+        QVERIFY(own);
+        own->setProperty("checked", true);
+        QVERIFY(QMetaObject::invokeMethod(own, "toggled"));
+        QCOMPARE(ctrl.deviceOverrides().at(1).toMap().value(QStringLiteral("naturalScroll")).toBool(), true);
+        QVERIFY(QMetaObject::invokeMethod(item("deviceOverrideRemove2"), "clicked"));
+        QTRY_VERIFY(add->hasActiveFocus());
+        QCOMPARE(ctrl.deviceOverrides().size(), 2);
+
+        // The rows after a removed one move up, and the keys stay on the button at the same place.
+        QQuickItem* const firstRemove = item("deviceOverrideRemove0");
+        QVERIFY(firstRemove);
+        firstRemove->forceActiveFocus();
+        QVERIFY(QMetaObject::invokeMethod(firstRemove, "clicked"));
+        QCOMPARE(ctrl.deviceOverrides().size(), 1);
+        QCOMPARE(item("deviceOverrideRemove0"), firstRemove);
+        QVERIFY(firstRemove->hasActiveFocus());
+        QCOMPARE(item("deviceOverride0")->property("text").toString(), QStringLiteral("Sample Touchpad"));
+        // The keys do not stay on a row that goes.
+        item("deviceOverrideNaturalScroll0")->forceActiveFocus();
+        ctrl.removeDeviceOverride(0);
+        QTRY_VERIFY(add->hasActiveFocus());
+
+        // A device that goes or comes changes the page. Without one there is only the empty state.
+        QQuickItem* const empty = item("pointerNoDevice");
+        QVERIFY(empty);
+        QVERIFY(!empty->isVisible());
+        ipcEnv.inputTarget.deviceList = {mockPointerDevices().at(1)};
+        ipcEnv.router.broadcastEvent(QStringLiteral("input"), QStringLiteral("deviceRemoved"), {});
+        QTRY_VERIFY(empty->isVisible());
+        QVERIFY(!speedRow->isVisible());
+        ipcEnv.inputTarget.deviceList = mockPointerDevices();
+        ipcEnv.router.broadcastEvent(QStringLiteral("input"), QStringLiteral("deviceAdded"), {});
+        QTRY_VERIFY(!empty->isVisible());
+        QVERIFY(speedRow->isVisible());
+
+        // A device can have settings of its own beside the settings for a part of its name.
+        while (!ctrl.deviceOverrides().isEmpty()) {
+            ctrl.removeDeviceOverride(0);
+        }
+        QTRY_COMPARE(ctrl.otherDevices().size(), 3);
+        ctrl.addDeviceOverride(QStringLiteral("sample t"));
+        QCOMPARE(ctrl.otherDevices().size(), 3);
+        ctrl.addDeviceOverride(QStringLiteral("Sample Touchpad"));
+        QCOMPARE(ctrl.otherDevices(),
+                 (QStringList{QStringLiteral("Sample Trackball"), QStringLiteral("Sample Mouse")}));
+
+        // While Phosphor gives no devices or does not run, the page does not know them and shows all settings.
+        ipcEnv.inputTarget.deviceList.clear();
+        ipcEnv.router.broadcastEvent(QStringLiteral("input"), QStringLiteral("deviceRemoved"), {});
+        QTRY_VERIFY(ctrl.otherDevices().isEmpty());
+        QVERIFY(!ctrl.hasNoDevice());
+        ipcEnv.inputTarget.deviceList = {mockPointerDevices().at(1)};
+        ipcEnv.router.broadcastEvent(QStringLiteral("input"), QStringLiteral("deviceRemoved"), {});
+        QTRY_VERIFY(ctrl.hasNoDevice());
+        ipcEnv.bridge->stop();
+        QTRY_VERIFY(!ctrl.hasNoDevice());
+        QVERIFY(speedRow->isVisible());
+        QVERIFY(ctrl.screens().isEmpty());
+        host.verifyNoWarnings();
+    }
+
+    void pointerPageTabletAndLook()
+    {
+        MockIpcEnv ipcEnv;
+        ipcEnv.outputsTarget.outputList = realisticMockOutputs();
+        ipcEnv.inputTarget.deviceList = mockPointerDevices();
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        QVERIFY(ipcEnv.start());
+        QTRY_VERIFY(ipcEnv.bridge->isConnected());
+        PointerPageController ctrl(QStringLiteral("phosphor:pointer"), &store, ipcEnv.bridge.get());
+        PointerLookDomain& look = *ctrl.look();
+        PhosphorControl::ApplicationController app;
+        PageHost host;
+        host.load(QStringLiteral("PointerPage.qml"), &ctrl, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        const auto item = [&host](const char* name) {
+            return PageHost::findQuickItem(host.page, QString::fromLatin1(name));
+        };
+        const auto reveal = [&host](const char* anchor) {
+            return QMetaObject::invokeMethod(host.page, "revealAnchor",
+                                             Q_ARG(QVariant, QVariant(QString::fromLatin1(anchor))));
+        };
+        QVERIFY(reveal("tabletArea"));
+        QCOMPARE(item("pointerTabSlot")->property("currentTabId").toString(), QStringLiteral("tablet"));
+
+        // The list has the connected screens. A screen that is not connected shows with its name.
+        QTRY_COMPARE(ctrl.screens(), (QStringList{QStringLiteral("DP-1"), QStringLiteral("HDMI-A-1")}));
+        QQuickItem* const screen = item("tabletOutputNameControl");
+        QQuickItem* const touchScreen = item("touchOutputNameControl");
+        QVERIFY(screen && touchScreen);
+        QCOMPARE(screen->property("displayText").toString(), QStringLiteral("All screens"));
+        QCOMPARE(touchScreen->property("displayText").toString(), QStringLiteral("Automatic"));
+        QVERIFY(QMetaObject::invokeMethod(screen, "activated", Q_ARG(int, 2)));
+        QCOMPARE(ctrl.tabletOutputName(), QStringLiteral("HDMI-A-1"));
+        ctrl.setTouchOutputName(QStringLiteral("DP-9"));
+        QCOMPARE(touchScreen->property("displayText").toString(), QStringLiteral("DP-9"));
+        QQuickItem* const turn = item("tabletRotationControl");
+        QVERIFY(turn);
+        QVERIFY(QMetaObject::invokeMethod(turn, "activated", Q_ARG(int, 3)));
+        QCOMPARE(ctrl.tabletRotationDegrees(), 270);
+
+        // The sides of the area depend on each other. In mouse mode there is no area.
+        QQuickItem* const areaWidth = item("tabletAreaWidthControl");
+        QQuickItem* const left = item("tabletAreaXControl");
+        QVERIFY(areaWidth && left);
+        left->setProperty("value", 40);
+        QVERIFY(QMetaObject::invokeMethod(left, "valueModified"));
+        QCOMPARE(ctrl.tabletAreaX(), 40);
+        QCOMPARE(areaWidth->property("value").toInt(), 60);
+        areaWidth->setProperty("value", 80);
+        QVERIFY(QMetaObject::invokeMethod(areaWidth, "valueModified"));
+        QCOMPARE(areaWidth->property("value").toInt(), 60);
+        // The width without a change is all that the left edge leaves, and a reset gives it back.
+        QQuickItem* const widthRow = item("tabletAreaWidthRow");
+        QVERIFY(widthRow);
+        QVERIFY(!widthRow->property("modified").toBool());
+        ctrl.setTabletAreaWidth(30);
+        QVERIFY(widthRow->property("modified").toBool());
+        QVERIFY(QMetaObject::invokeMethod(widthRow, "reset"));
+        QCOMPARE(ctrl.tabletAreaWidth(), 60);
+        QVERIFY(!widthRow->property("modified").toBool());
+        // The rows show each area that a file can have.
+        ctrl.setTabletAreaX(97);
+        QCOMPARE(left->property("value").toInt(), 97);
+        QCOMPARE(areaWidth->property("value").toInt(), 3);
+        ctrl.setTabletAreaX(40);
+        ctrl.setTabletAreaWidth(60);
+        QQuickItem* const area = item("tabletAreaRow");
+        QVERIFY(area && area->isVisible());
+        ctrl.setTabletRelativeMode(true);
+        QVERIFY(!area->isVisible());
+        ctrl.setTabletRelativeMode(false);
+        QVERIFY(area->isVisible());
+
+        QQuickItem* const lowest = item("tabletPressureMinControl");
+        QQuickItem* const highest = item("tabletPressureMaxControl");
+        QVERIFY(lowest && highest);
+        highest->setProperty("value", 50.0);
+        QVERIFY(QMetaObject::invokeMethod(highest, "moved"));
+        QCOMPARE(ctrl.tabletPressureMax(), 0.5);
+        ctrl.setTabletPressureMin(0.333);
+        QVERIFY(std::abs(lowest->property("value").toReal() - 33.3) < 0.01);
+
+        QVERIFY(reveal("cursorTheme"));
+        QCOMPARE(item("pointerTabSlot")->property("currentTabId").toString(), QStringLiteral("look"));
+        QTRY_COMPARE(look.availableThemes(), (QStringList{QStringLiteral("Breeze"), QStringLiteral("Phosphor")}));
+        // A theme that the user installs is in the list when the tab shows again.
+        QVERIFY(reveal("tabletArea"));
+        ipcEnv.inputTarget.themeList.append(QStringLiteral("Sample"));
+        QVERIFY(reveal("cursorTheme"));
+        QTRY_COMPARE(look.availableThemes(),
+                     (QStringList{QStringLiteral("Breeze"), QStringLiteral("Phosphor"), QStringLiteral("Sample")}));
+        QQuickItem* const themes = item("cursorThemeControl");
+        QQuickItem* const missing = item("cursorThemeMissing");
+        QVERIFY(themes && missing);
+        QCOMPARE(themes->property("displayText").toString(), QStringLiteral("System default"));
+        QVERIFY(!missing->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(themes, "activated", Q_ARG(int, 1)));
+        QCOMPARE(look.theme(), QStringLiteral("Breeze"));
+        QVERIFY(!missing->isVisible());
+        look.setTheme(QStringLiteral("Sunset"));
+        QCOMPARE(themes->property("displayText").toString(), QStringLiteral("Sunset"));
+        QVERIFY(missing->isVisible());
+        look.setTheme(QStringLiteral("default"));
+        QVERIFY(!missing->isVisible());
+
+        QQuickItem* const hide = item("hideAfterInactiveMsControl");
+        QVERIFY(hide);
+        hide->setProperty("value", 15.0);
+        QVERIFY(QMetaObject::invokeMethod(hide, "moved"));
+        QCOMPARE(look.hideAfterInactiveMs(), 15000);
+        QQuickItem* const paste = item("middleClickPasteControl");
+        QVERIFY(paste);
+        paste->setProperty("checked", false);
+        QVERIFY(QMetaObject::invokeMethod(paste, "toggled"));
+        QVERIFY(!ctrl.middleClickPaste());
+        QQuickItem* const policy = item("cursorHardwarePolicyControl");
+        QVERIFY(policy);
+        QVERIFY(QMetaObject::invokeMethod(policy, "activated", Q_ARG(int, 1)));
+        QCOMPARE(look.hardwarePolicy(), QStringLiteral("software"));
         host.verifyNoWarnings();
     }
 
@@ -1175,27 +1495,70 @@ private Q_SLOTS:
             }
         }
 
-        // 2. InputPage with realistic staged settings and device overrides.
+        // 2. The pages Focus and Pointer: each tab, state and open list.
         {
             QTemporaryDir dir;
             QVERIFY(dir.isValid());
             PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
-            InputPageController ctrl(QStringLiteral("phosphor:input"), &store);
-            ctrl.setFocusPolicy(QStringLiteral("sloppy"));
-            ctrl.setFocusFollowsMouseDelayMs(50);
-            ctrl.setMouseAccelSpeed(0.25);
-            ctrl.setMouseAccelProfile(QStringLiteral("flat"));
-            ctrl.setTouchpadNaturalScroll(true);
-            ctrl.addDeviceOverride(QStringLiteral("Logitech MX Master 3S"));
-            ctrl.addDeviceOverride(QStringLiteral("Apple Magic Trackpad"));
-            ctrl.updateDeviceOverride(1, {{QStringLiteral("naturalScroll"), true}});
+            FocusPageController focus(QStringLiteral("phosphor:focus"), &store);
             PhosphorControl::ApplicationController app;
             PageHost host;
-            host.load(QStringLiteral("InputPage.qml"), &ctrl, &app);
+            host.load(QStringLiteral("FocusPage.qml"), &focus, &app);
             if (QTest::currentTestFailed()) {
                 return;
             }
-            host.captureShots(QStringLiteral("input"), dirPath);
+            host.captureShots(QStringLiteral("focus"), dirPath, 480);
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+        }
+        {
+            MockIpcEnv ipcEnv;
+            ipcEnv.outputsTarget.outputList = realisticMockOutputs();
+            ipcEnv.inputTarget.deviceList = mockPointerDevices();
+            QVERIFY(ipcEnv.start());
+            QTRY_VERIFY(ipcEnv.bridge->isConnected());
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+            PointerPageController ctrl(QStringLiteral("phosphor:pointer"), &store, ipcEnv.bridge.get());
+            QTRY_COMPARE(ctrl.screens().size(), 2);
+            QTRY_COMPARE(ctrl.look()->availableThemes().size(), 2);
+            QTRY_COMPARE(ctrl.otherDevices().size(), 3);
+            ctrl.addDeviceOverride(QStringLiteral("Sample Trackball"));
+            PhosphorControl::ApplicationController app;
+            PageHost host;
+            host.load(QStringLiteral("PointerPage.qml"), &ctrl, &app);
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+            const auto shoot = [&](const char* anchor, const char* slug, int height, const char* list = "") {
+                QVERIFY(QMetaObject::invokeMethod(host.page, "revealAnchor",
+                                                  Q_ARG(QVariant, QVariant(QString::fromLatin1(anchor)))));
+                host.captureShots(QString::fromLatin1(slug), dirPath, height, QString::fromLatin1(list));
+            };
+            shoot("pointerSpeed", "pointer-devices", 1480);
+            shoot("pointerSpeed", "pointer-devices-acceleration-list", 1480, "mouseAccelProfile");
+            shoot("pointerSpeed", "pointer-devices-button-list", 1480, "trackpointScrollWith");
+            shoot("pointerSpeed", "pointer-devices-add-list", 1480, "deviceOverrideName");
+            shoot("tabletArea", "pointer-tablet", 980);
+            shoot("tabletArea", "pointer-tablet-screen-list", 980, "tabletOutputNameControl");
+            shoot("tabletArea", "pointer-tablet-rotation-list", 980, "tabletRotationControl");
+            shoot("tabletArea", "pointer-touch-screen-list", 980, "touchOutputNameControl");
+            shoot("cursorTheme", "pointer-look", 520);
+            shoot("cursorTheme", "pointer-look-theme-list", 520, "cursorThemeControl");
+            shoot("cursorTheme", "pointer-look-policy-list", 520, "cursorHardwarePolicyControl");
+            ctrl.look()->setTheme(QStringLiteral("Sunset"));
+            shoot("cursorTheme", "pointer-look-missing", 520);
+            ctrl.setMouseAccelSpeed(0.25);
+            ctrl.setMouseScrollWith(QStringLiteral("back"));
+            ctrl.setTouchpadNaturalScroll(true);
+            ctrl.setTouchpadTapDrag(QStringLiteral("lock"));
+            shoot("pointerSpeed", "pointer-devices-changed", 1480);
+            ipcEnv.inputTarget.deviceList = {mockPointerDevices().at(1)};
+            ipcEnv.router.broadcastEvent(QStringLiteral("input"), QStringLiteral("deviceRemoved"), {});
+            QTRY_VERIFY(ctrl.hasNoDevice());
+            shoot("pointerSpeed", "pointer-devices-none", 520);
             if (QTest::currentTestFailed()) {
                 return;
             }

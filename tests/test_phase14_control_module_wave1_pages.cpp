@@ -5,7 +5,6 @@
 #include <accessibilitypagecontroller.h>
 #include <appearancepagecontroller.h>
 #include <compatibilitypagecontroller.h>
-#include <cursorpagecontroller.h>
 #include <phosphorconfigstore.h>
 #include <pluginspagecontroller.h>
 #include <xwaylandpagecontroller.h>
@@ -18,7 +17,6 @@
 #include <QFontDatabase>
 #include <QGuiApplication>
 #include <QImage>
-#include <QJSValue>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -332,12 +330,12 @@ private Q_SLOTS:
     void sourcePurity()
     {
         const QStringList files = {
-            QStringLiteral("AboutPage.qml"),         QStringLiteral("AccessibilityPage.qml"),
-            QStringLiteral("AppearancePage.qml"),    QStringLiteral("CursorPage.qml"),
-            QStringLiteral("XwaylandPage.qml"),      QStringLiteral("PluginsPage.qml"),
-            QStringLiteral("CompatibilityPage.qml"), QStringLiteral("ChoiceRow.qml"),
-            QStringLiteral("PageRow.qml"),           QStringLiteral("SliderRow.qml"),
-            QStringLiteral("SwitchRow.qml"),         QStringLiteral("ValueList.qml"),
+            QStringLiteral("AboutPage.qml"),      QStringLiteral("AccessibilityPage.qml"),
+            QStringLiteral("AppearancePage.qml"), QStringLiteral("XwaylandPage.qml"),
+            QStringLiteral("PluginsPage.qml"),    QStringLiteral("CompatibilityPage.qml"),
+            QStringLiteral("ChoiceRow.qml"),      QStringLiteral("PageRow.qml"),
+            QStringLiteral("SliderRow.qml"),      QStringLiteral("SwitchRow.qml"),
+            QStringLiteral("ValueList.qml"),
         };
         const QRegularExpression hexColorRe(QStringLiteral(R"("#[0-9A-Fa-f]{3,8}")"));
 
@@ -590,113 +588,6 @@ private Q_SLOTS:
         QTRY_COMPARE(sizeSpin->property("value").toInt(), 10);
 
         host.captureShots(QStringLiteral("appearance"));
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-        host.verifyNoWarnings();
-    }
-
-    void cursorPage()
-    {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
-        CursorPageController ctrl(QStringLiteral("phosphor:cursor"), &store, nullptr);
-        PhosphorControl::ApplicationController app;
-
-        PageHost host;
-        host.load(QStringLiteral("CursorPage.qml"), &ctrl, &app);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-
-        const QStringList anchors = manifestAnchorsForPage(QStringLiteral("cursor"));
-        QCOMPARE(anchors.size(), 6);
-        host.verifyAnchors(anchors);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-        host.verifyCentered(920);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-        host.verifyCentered(520);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-
-        auto* themeCombo = host.page->findChild<QQuickItem*>(QStringLiteral("cursorThemeCombo"));
-        auto* sizeSpin = host.page->findChild<QQuickItem*>(QStringLiteral("cursorSizeSpin"));
-        auto* hideTypingSwitch = host.page->findChild<QQuickItem*>(QStringLiteral("hideWhenTypingSwitch"));
-        auto* hideInactiveSpin = host.page->findChild<QQuickItem*>(QStringLiteral("hideInactiveSpin"));
-        auto* hwCombo = host.page->findChild<QQuickItem*>(QStringLiteral("hardwarePolicyCombo"));
-        auto* shakeSwitch = host.page->findChild<QQuickItem*>(QStringLiteral("shakeToFindSwitch"));
-        QVERIFY(themeCombo && sizeSpin && hideTypingSwitch && hideInactiveSpin && hwCombo && shakeSwitch);
-
-        verifyRightAlignedWiderPopup(themeCombo);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-        verifyRightAlignedWiderPopup(hwCombo);
-        if (QTest::currentTestFailed()) {
-            return;
-        }
-
-        // Verify custom "Off" text, stable implicitWidth, and safe valueFromText parsing.
-        QCOMPARE(hideInactiveSpin->property("value").toInt(), 0);
-        QCOMPARE(hideInactiveSpin->property("displayText").toString(), QStringLiteral("Off"));
-        QCOMPARE(hideInactiveSpin->property("suffix").toString(), QString());
-        const qreal widthAtZero = hideInactiveSpin->implicitWidth();
-
-        ctrl.setHideAfterInactiveMs(1500);
-        QTRY_COMPARE(hideInactiveSpin->property("value").toInt(), 1500);
-        QCOMPARE(hideInactiveSpin->property("suffix").toString(), QStringLiteral("ms"));
-        QVERIFY2(std::abs(hideInactiveSpin->implicitWidth() - widthAtZero) < 0.5,
-                 qPrintable(QStringLiteral("SpinBox width jumped between 0 (%1) and 1500 (%2)")
-                                .arg(widthAtZero)
-                                .arg(hideInactiveSpin->implicitWidth())));
-
-        // Invalid text in valueFromText does not throw or warn; returns current value.
-        const QLocale loc = hideInactiveSpin->property("locale").toLocale();
-        QJSValue valueFromTextFn = hideInactiveSpin->property("valueFromText").value<QJSValue>();
-        QVERIFY(valueFromTextFn.isCallable());
-        const QJSValue jsLocale = host.engine.toScriptValue(loc);
-        const QJSValue invalidRes = valueFromTextFn.call({QJSValue(QStringLiteral("not-a-number")), jsLocale});
-        QVERIFY(!invalidRes.isError());
-        QCOMPARE(invalidRes.toInt(), 1500);
-        const QJSValue offRes = valueFromTextFn.call({QJSValue(QStringLiteral("Off")), jsLocale});
-        QVERIFY(!offRes.isError());
-        QCOMPARE(offRes.toInt(), 0);
-        const QJSValue msRes = valueFromTextFn.call({QJSValue(QStringLiteral("2500 ms")), jsLocale});
-        QVERIFY(!msRes.isError());
-        QCOMPARE(msRes.toInt(), 2500);
-
-        // Committing invalid text through the editor reverts the displayed text to displayText.
-        QQuickItem* hideEditor = hideInactiveSpin->property("contentItem").value<QQuickItem*>();
-        QVERIFY(hideEditor != nullptr);
-        hideInactiveSpin->forceActiveFocus();
-        hideEditor->setProperty("text", QStringLiteral("not-a-number"));
-        QVERIFY(QMetaObject::invokeMethod(hideEditor, "editingFinished"));
-        QTRY_COMPARE(hideInactiveSpin->property("value").toInt(), 1500);
-        QTRY_COMPARE(hideEditor->property("text").toString(), hideInactiveSpin->property("displayText").toString());
-
-        // Uncommitted text in editor resets cleanly on discard() while keeping reactive binding.
-        hideEditor->setProperty("text", QStringLiteral("bogus"));
-        ctrl.discard();
-        QTRY_COMPARE(hideInactiveSpin->property("value").toInt(), 0);
-        QTRY_COMPARE(hideEditor->property("text").toString(), QStringLiteral("Off"));
-        ctrl.setHideAfterInactiveMs(500);
-        QTRY_COMPARE(hideEditor->property("text").toString(), QStringLiteral("500"));
-
-        // Dynamic theme model resyncs when an unknown theme is staged.
-        ctrl.setTheme(QStringLiteral("CustomCursorTheme"));
-        QTRY_COMPARE(themeCombo->property("displayText").toString(), QStringLiteral("CustomCursorTheme"));
-
-        ctrl.resetToDefaults();
-        QTRY_COMPARE(hideInactiveSpin->property("value").toInt(), 0);
-        QTRY_COMPARE(themeCombo->property("currentIndex").toInt(), 0);
-
-        host.captureShots(QStringLiteral("cursor"));
         if (QTest::currentTestFailed()) {
             return;
         }

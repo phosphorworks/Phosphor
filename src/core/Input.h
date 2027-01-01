@@ -177,7 +177,7 @@ struct TrackpointConfig
     AccelProfile accelProfile = AccelProfile::Adaptive;
     bool naturalScroll = false;
     double scrollFactor = 1.0; ///< Clamped to [0.1, 10.0]
-    std::uint32_t scrollButton = 274; ///< BTN_MIDDLE
+    std::uint32_t scrollButton = 274; ///< Linux BTN_* code, BTN_MIDDLE by default (0 = no button scrolls)
     bool scrollButtonLock = false;
 
     [[nodiscard]] bool operator==(const TrackpointConfig&) const noexcept = default;
@@ -231,7 +231,7 @@ struct InputDeviceOverride
     std::optional<bool> middleEmulation;
     std::optional<double> scrollFactor;
     std::optional<ScrollMethod> scrollMethod;
-    std::optional<std::uint32_t> scrollButton;
+    std::optional<std::uint32_t> scrollButton; ///< 0 is as in MouseConfig and TrackpointConfig
     std::optional<bool> scrollButtonLock;
     std::optional<bool> tapToClick;
     std::optional<bool> disableWhileTyping;
