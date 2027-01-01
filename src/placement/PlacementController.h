@@ -401,6 +401,9 @@ public:
     /// The strips of the workspaces of @p output that scroll, for the overview. An output with parts has none, because
     /// its strips end at the edge of their part.
     void collectOverviewStrips(OutputId output, std::vector<OverviewStrip>& out) const;
+    /// Adds the columns of the strip that @p screenId, an output or a part of one, has on @p workspace.
+    void collectStripPlaces(const QString& screenId, WorkspaceId workspace, const QStringList& leftOut,
+                            std::vector<OverviewStripPlace>& out) const;
     /// The zones and the windows in no zone of the workspaces of @p output that snap, for the overview.
     void collectOverviewZones(OutputId output, std::vector<OverviewZones>& out) const;
     [[nodiscard]] bool isInZone(ViewId view, const OverviewZone& zone) const;
@@ -556,6 +559,7 @@ private:
     static void cbViewSizeHintsChanged(void* userData, ViewId id);
     static bool cbIsViewManagedByPlacement(void* userData, ViewId id);
     static RectI cbViewCrop(void* userData, ViewId id);
+    static void cbStripPlaces(void* userData, OutputId output, std::vector<OverviewStripPlace>& out);
     static bool cbViewMoveResizeStarted(void* userData, ViewId id, bool isResize, std::uint32_t edges,
                                         const RectI& startGeometry);
     static void cbViewMoveResizeUpdated(void* userData, ViewId id, bool isResize, std::uint32_t edges, double pointerX,

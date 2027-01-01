@@ -2485,7 +2485,8 @@ private Q_SLOTS:
         QTest::addColumn<QString>("motion");
         for (const auto& [hdr, scale] : {std::pair(false, 1.0), {true, 1.0}, {false, 1.5}, {false, 2.0}}) {
             for (const char* const look : {"chain", "style", "glass"}) {
-                for (const char* const motion : {"leave", "arrive", "peek", "strip", "floating strip"}) {
+                for (const char* const motion :
+                     {"leave", "arrive", "peek", "strip", "parked strip", "floating strip"}) {
                     QTest::addRow("%s, %s, %s at %.1f", motion, look, hdr ? "HDR" : "SDR", scale)
                         << hdr << scale << QString::fromLatin1(look) << QString::fromLatin1(motion);
                 }
@@ -2516,7 +2517,9 @@ private Q_SLOTS:
         QVERIFY(comp.scene().setColor(wallpaper, {0.9f, 0.3f, 0.1f, 1.0f}));
         SurfaceDecorationController decorations;
         std::array<ShmWindow, 2> windows;
+        OverviewStripPlace stripPlace;
         const auto cleanup = qScopeGuard([&] {
+            comp.setPlacementObserver(PlacementObserver{});
             for (ShmWindow& win : windows) {
                 win.destroy();
             }
@@ -2589,6 +2592,21 @@ private Q_SLOTS:
         cfg.workspaceSwitchMs = 1000;
         comp.setEffectsConfig(cfg);
         double shift = 0.0;
+        const bool isFloatingStrip = motion == QLatin1StringView("floating strip");
+        if (motion == QLatin1StringView("parked strip")) {
+            // The layout takes the column out of view, and the strip still shows it on its way.
+            const RectI parked{5, 5000, places[0].width, places[0].height};
+            const RectI frame = comp.viewFrameGeometry(views.front());
+            stripPlace = {.view = views.front(), .x = frame.x, .y = frame.y};
+            comp.applyTransactionViewGeometry(views.front(), parked, /*cropLateClient=*/false);
+            comp.setPlacementObserver(PlacementObserver{
+                .userData = &stripPlace,
+                .stripPlaces =
+                    [](void* place, OutputId, std::vector<OverviewStripPlace>& out) {
+                        out.push_back(*static_cast<const OverviewStripPlace*>(place));
+                    },
+            });
+        }
         if (motion == QLatin1StringView("leave")) {
             QVERIFY(comp.activateWorkspace(other));
             QVERIFY(comp.isWorkspaceStreamActive());
@@ -2612,8 +2630,8 @@ private Q_SLOTS:
             QVERIFY(scene.motion.advanceStripAnimations(comp, scene.simNs));
             const StripScrollState* const strip = comp.activeStripScrollForOutput(scene.out);
             QVERIFY(strip != nullptr);
-            shift = motion == QLatin1StringView("strip") ? std::lround(strip->offsetLogicalPx) * scale : 0.0;
-            QVERIFY(motion != QLatin1StringView("strip") || std::abs(shift) > 8);
+            shift = isFloatingStrip ? 0.0 : std::lround(strip->offsetLogicalPx) * scale;
+            QVERIFY(isFloatingStrip || std::abs(shift) > 8);
         }
         // The second frame has the cached picture of a chain.
         const QImage firstPicture = scene.picture();

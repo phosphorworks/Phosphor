@@ -5401,8 +5401,8 @@ void Compositor::appendTabIndicatorDraws(const OutputHot& oh, double scale, TabG
 
 void Compositor::appendWindowDraws(const OutputHot& oh, double scale, const ViewHot& window, std::int32_t shiftX,
                                    std::int32_t shiftY, std::pmr::vector<DrawListEntry>& scratch,
-                                   std::pmr::vector<QuadDrawItem>& outDraws, const OverviewMove& move,
-                                   bool cropped) const
+                                   std::pmr::vector<QuadDrawItem>& outDraws, const OverviewMove& move, bool cropped,
+                                   const RectI& area) const
 {
     const NodeHot* const rootHot = m_scene.hot(window.viewRootNode);
     if (!rootHot) {
@@ -5413,7 +5413,8 @@ void Compositor::appendWindowDraws(const OutputHot& oh, double scale, const View
     // Content above the output can go down into it.
     RectI localClip = oh.logicalGeometry.translated(move.scrollX - vx, move.scrollY - vy - move.lowered);
     localClip.height += move.lowered;
-    const RectI crop = cropped && !rootHot->crop.isEmpty() ? rootHot->crop.translated(-vx, -vy) : RectI{};
+    const RectI shownIn = !area.isEmpty() ? area : cropped ? rootHot->crop : RectI{};
+    const RectI crop = shownIn.isEmpty() ? RectI{} : shownIn.translated(-vx, -vy);
     const std::int32_t scrollPxX = overviewPixel(move.scrollX, 0, scale);
     const std::int32_t scrollPxY = overviewPixel(move.scrollY, 0, scale);
     // The tab indicator is above the window and below its popups, as in a frame on the screen.
@@ -5424,7 +5425,7 @@ void Compositor::appendWindowDraws(const OutputHot& oh, double scale, const View
             appendTabIndicatorDraws(oh, scale, window.tabGroup, shiftX, shiftY, outDraws,
                                     /*blurredBelow=*/false, move);
             for (std::size_t i = first; !crop.isEmpty() && i < outDraws.size(); ++i) {
-                outDraws[i].cropPixels = logicalToOutputPixelsUnclamped(rootHot->crop, oh.logicalGeometry, scale);
+                outDraws[i].cropPixels = logicalToOutputPixelsUnclamped(shownIn, oh.logicalGeometry, scale);
             }
         }
     };
@@ -7166,6 +7167,16 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     const auto shiftX = ss->verticalAxis ? 0 : static_cast<std::int32_t>(std::lround(ss->offsetLogicalPx));
     const auto shiftY = ss->verticalAxis ? static_cast<std::int32_t>(std::lround(ss->offsetLogicalPx)) : 0;
     stripPass.isDesktopPicture = true;
+    std::vector<OverviewStripPlace> places;
+    if (m_placementObserver.stripPlaces) {
+        m_placementObserver.stripPlaces(m_placementObserver.userData, outputId, places);
+    }
+    const auto isOutOfView = [this](const RectI& frame) {
+        return std::ranges::none_of(m_outputs.ids(), [&](OutputId id) {
+            const OutputHot* const output = m_outputs.hot(id);
+            return output && output->enabled && frame.intersects(output->logicalGeometry);
+        });
+    };
     stripPass.windowShiftX = shiftX;
     stripPass.windowShiftY = shiftY;
 
@@ -7186,7 +7197,21 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
                 continue;
             }
         }
-        appendWindowDraws(*oh, oh->fractionalScale, *vh, shiftX, shiftY, childEntries, stripPass.draws);
+        StripShift parked{.view = vid};
+        RectI area;
+        if (const RectI frame = viewFrameGeometry(vid); isOutOfView(frame)) {
+            // The layout also hides windows below the outputs that the strip did not carry there.
+            const auto place = std::ranges::find(places, vid, &OverviewStripPlace::view);
+            if (place == places.end() || place->overflows) {
+                continue;
+            }
+            parked.x = place->x - frame.x;
+            parked.y = place->y - frame.y;
+            stripPass.stripShifts.push_back(parked);
+            area = place->area;
+        }
+        appendWindowDraws(*oh, oh->fractionalScale, *vh, shiftX + parked.x, shiftY + parked.y, childEntries,
+                          stripPass.draws, OverviewMove{}, /*cropped=*/true, area);
     }
     outPlan.offscreenPasses.push_back(std::move(stripPass));
 

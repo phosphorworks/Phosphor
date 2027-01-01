@@ -3292,6 +3292,220 @@ private Q_SLOTS:
                  f.placement->runtime()->windowTracker()->isWindowFloating(f.placement->canonicalIdForView(view)));
     }
 
+    /// The engine keeps a column that is out of view below the output. A strip that moves shows it where it passes.
+    void testAMovingStripShowsTheColumnsOutOfView()
+    {
+        ModeFixture f;
+        f.hasSecondOutput = true;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-movingstrip")));
+        const WorkspaceId workspace = f.comp.activeWorkspace();
+        const OutputId output = f.comp.outputByName("OUT-1");
+        const OutputId other = f.comp.outputByName("OUT-2");
+        QVERIFY(f.comp.setWorkspaceLayoutMode(workspace, WorkspaceLayoutMode::Scroll));
+        QVERIFY(f.settle());
+        std::vector<ViewId> views;
+        for (std::size_t i = 0; i < 4; ++i) {
+            QVERIFY(f.open(i, "app.movingstrip", 300, 200));
+            views.push_back(f.comp.stackingOrder().back());
+            QCOMPARE(f.comp.views().hot(views.back())->output, output);
+        }
+        // Each column is in the picture where the strip has it, moved with the strip. Returns how many are out of view.
+        const auto checkPicture = [&](int& parkedCount) {
+            parkedCount = 0;
+            std::vector<OverviewStrip> strips;
+            f.placement->collectOverviewStrips(output, strips);
+            QCOMPARE(strips.size(), std::size_t{1});
+            QCOMPARE(strips.front().places.size(), views.size());
+            const auto pictureOf = [&](OutputId shownOn, double offset, FramePlan& plan, FrameArena& arena) {
+                f.comp.setOutputStripScrollState(shownOn,
+                                                 StripScrollState{.output = shownOn,
+                                                                  .workAreaLogical = {},
+                                                                  .offsetLogicalPx = offset,
+                                                                  .active = true});
+                f.comp.buildStripScrollPlan(shownOn, arena, plan);
+                f.comp.clearOutputStripScrollState(shownOn);
+                return std::ranges::find_if(plan.offscreenPasses, &OffscreenPassPlan::isDesktopPicture);
+            };
+            for (const OverviewStripPlace& place : strips.front().places) {
+                const RectI frame = f.comp.viewFrameGeometry(place.view);
+                parkedCount += frame.y >= 800 ? 1 : 0;
+                // The offset that brings the column to the left edge of the output.
+                FrameArena arena;
+                FramePlan plan(arena.resource());
+                const auto picture = pictureOf(output, -place.x, plan, arena);
+                QVERIFY(picture != plan.offscreenPasses.end());
+                const SurfaceId surface = f.comp.views().hot(place.view)->surface;
+                const auto draw = std::ranges::find(picture->draws, surface, &QuadDrawItem::surface);
+                QVERIFY2(draw != picture->draws.end(), "the column is not in the picture");
+                const RectI content = f.comp.views().hot(place.view)->geometry;
+                QCOMPARE(draw->dstPixels.x, content.x - frame.x);
+                QCOMPARE(draw->dstPixels.y, content.y - frame.y + place.y);
+            }
+            // The strip of the other output does not bring the columns of this one.
+            FrameArena arena;
+            FramePlan plan(arena.resource());
+            const auto picture = pictureOf(other, 0.0, plan, arena);
+            QVERIFY(picture != plan.offscreenPasses.end());
+            QVERIFY(picture->stripShifts.empty());
+        };
+        int parked = 0;
+        for (const ViewId focus : {views.back(), views.front(), views[1]}) {
+            f.comp.focusView(focus);
+            QVERIFY(f.settle());
+            checkPicture(parked);
+            QVERIFY(!QTest::currentTestFailed());
+            QVERIFY(parked > 0);
+        }
+        // A column between the one in view and a parked one goes away. The parked one is nearer then, and its window
+        // stays where it is.
+        f.comp.focusView(views.back());
+        QVERIFY(f.settle());
+        checkPicture(parked);
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY(parked > 1);
+        f.windows[1].destroy();
+        QVERIFY(f.settle());
+        views.erase(views.begin() + 1);
+        checkPicture(parked);
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY(parked > 0);
+    }
+
+    void testAMovingStripHidesWhatTheStackPushesOut_data()
+    {
+        QTest::addColumn<bool>("isInView");
+        QTest::addColumn<bool>("isVertical");
+        QTest::newRow("its column is in view") << true << false;
+        QTest::newRow("its column is out of view") << false << false;
+        QTest::newRow("its row is in view") << true << true;
+        QTest::newRow("its row is out of view") << false << true;
+    }
+
+    /// The minimum sizes of two windows in a stack do not fit on the screen, so the layout hides the second one. It
+    /// does not show while the strip moves, also when the strip moves over the place where the layout keeps it.
+    void testAMovingStripHidesWhatTheStackPushesOut()
+    {
+        QFETCH(const bool, isInView);
+        QFETCH(const bool, isVertical);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-stackedstrip")));
+        f.placement->runtime()->settings()->setScrollingStripAxis(isVertical ? 2 : 1);
+        QVERIFY(f.useMode(QStringLiteral("scrolling")));
+        const QString name = QStringLiteral("OUT-1");
+        auto* const strip = qobject_cast<PhosphorScrollEngine::ScrollEngine*>(f.placement->runtime()->scrollEngine());
+        QVERIFY(strip);
+        std::array<ViewId, 4> views;
+        for (std::size_t i = 0; i < 2; ++i) {
+            QVERIFY(f.open(i, "app.stackedstrip", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        f.comp.focusView(views[0]);
+        strip->consumeWindowIntoColumn(name);
+        QVERIFY(f.settle());
+        for (std::size_t i = 0; i < 2; ++i) {
+            xdg_toplevel_set_min_size(f.windows[i].toplevel, isVertical ? 900 : 0, isVertical ? 0 : 600);
+            wl_surface_commit(f.windows[i].surface);
+        }
+        QVERIFY(f.settle());
+        for (std::size_t i = 2; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.stackedstrip", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        f.comp.focusView(isInView ? views[0] : views[3]);
+        QVERIFY(f.settle());
+        const auto tiles = strip->stripTilesForDesktop(name, 0);
+        const auto tileOf = [&](ViewId view) {
+            return *std::ranges::find(tiles, f.placement->canonicalIdForView(view),
+                                      &PhosphorScrollEngine::ScrollStripPlacedTile::windowId);
+        };
+        QCOMPARE(tiles.size(), qsizetype(views.size()));
+        QVERIFY(!tileOf(views[0]).overflows);
+        QVERIFY(tileOf(views[1]).overflows);
+        QCOMPARE(f.comp.viewFrameGeometry(views[0]).y < 800, isInView);
+        QVERIFY(f.comp.viewFrameGeometry(views[1]).y >= 800);
+
+        const OutputId output = f.comp.outputs().ids().front();
+        const auto shownAt = [&](double offset, ViewId view) {
+            f.comp.setOutputStripScrollState(output,
+                                             StripScrollState{.output = output,
+                                                              .workAreaLogical = {},
+                                                              .offsetLogicalPx = offset,
+                                                              .verticalAxis = isVertical,
+                                                              .active = true});
+            FrameArena arena;
+            FramePlan plan(arena.resource());
+            f.comp.buildStripScrollPlan(output, arena, plan);
+            const auto picture = std::ranges::find_if(plan.offscreenPasses, &OffscreenPassPlan::isDesktopPicture);
+            return picture != plan.offscreenPasses.end()
+                && std::ranges::contains(picture->draws, f.comp.views().hot(view)->surface, &QuadDrawItem::surface);
+        };
+        // The offset that brings the stack to the edge of the output.
+        const QRect stack = tileOf(views[0]).rect;
+        const double toStack = -static_cast<double>(isVertical ? stack.y() : stack.x());
+        QVERIFY(shownAt(toStack, views[0]));
+        for (const double offset : {toStack, 0.0, -600.0, 600.0}) {
+            QVERIFY2(!shownAt(offset, views[1]), qPrintable(QString::number(offset)));
+        }
+    }
+
+    /// The strip of the right part moves. A column that left it on its left side does not show over the left part.
+    void testAMovingStripStaysInItsPart()
+    {
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-partstrip")));
+        auto* const runtime = f.placement->runtime();
+        const QString output = QStringLiteral("OUT-1");
+        PhosphorScreens::VirtualScreenConfig config{output, {}};
+        for (int i = 0; i < 2; ++i) {
+            config.screens.append({PhosphorIdentity::VirtualScreenId::make(output, i), output, QString::number(i),
+                                   QRectF(i / 2.0, 0, 0.5, 1), i});
+        }
+        QVERIFY(runtime->screenManager()->setVirtualScreenConfig(output, config));
+        const QString right = PhosphorIdentity::VirtualScreenId::make(output, 1);
+        runtime->settings()->setScrollingStripAxis(1); // Horizontal.
+        // Without this setting, the windows have no crop of their own.
+        runtime->settings()->setScrollingCropStraddlers(false);
+        runtime->layoutService()->setAssignmentEntry(right, 1, QString(), 2, QString(), QString());
+        runtime->layoutService()->applyAssignmentChanges();
+        QVERIFY(f.settle());
+        QVERIFY(f.setRule("app.partstrip", QString(PhosphorEngineRules::ActionType::RouteToScreen),
+                          {{QString(PhosphorEngineRules::ActionParam::TargetScreenId), right}}));
+        std::array<ViewId, 4> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.partstrip", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        f.comp.focusView(views.back());
+        QVERIFY(f.settle());
+        const OutputId id = f.comp.outputs().ids().front();
+        const ViewId parked = views.front();
+        QVERIFY(f.comp.viewFrameGeometry(parked).y >= 800);
+        QVERIFY(f.comp.viewCrop(parked).isEmpty());
+
+        const QRect part = runtime->screenManager()->screenGeometry(right);
+        const auto tiles =
+            qobject_cast<PhosphorScrollEngine::ScrollEngine*>(runtime->scrollEngine())->stripTilesForDesktop(right, 0);
+        QCOMPARE(tiles.size(), qsizetype(views.size()));
+        // The offset at which the column is over both parts.
+        const QRect column = tiles.front().rect;
+        f.comp.setOutputStripScrollState(
+            id,
+            StripScrollState{.output = id,
+                             .workAreaLogical = {},
+                             .offsetLogicalPx = double(part.x() - column.width() / 2 - column.x()),
+                             .active = true});
+        FrameArena arena;
+        FramePlan plan(arena.resource());
+        f.comp.buildStripScrollPlan(id, arena, plan);
+        const auto picture = std::ranges::find_if(plan.offscreenPasses, &OffscreenPassPlan::isDesktopPicture);
+        QVERIFY(picture != plan.offscreenPasses.end());
+        const auto draw =
+            std::ranges::find(picture->draws, f.comp.views().hot(parked)->surface, &QuadDrawItem::surface);
+        QVERIFY(draw != picture->draws.end());
+        QVERIFY(draw->dstPixels.x < part.x() && draw->dstPixels.right() > part.x());
+        QCOMPARE(draw->cropPixels, (RectI{part.x(), part.y(), part.width(), part.height()}));
+    }
+
     /// The overview gets the whole strip, with the columns that the screen does not show.
     void testOverviewStripHasEachColumn()
     {
