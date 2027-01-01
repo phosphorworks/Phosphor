@@ -84,32 +84,43 @@ bool WorkspacesPageController::isUsableName(const QString& name, const QStringLi
     return !name.isEmpty() && name.toUtf8().size() <= kMaxNameBytes && !others.contains(name);
 }
 
-bool WorkspacesPageController::addName(const QString& name)
+QString WorkspacesPageController::refusal(const QString& name, int index) const
 {
     const QString trimmed = name.trimmed();
-    if (m_staged.names.size() >= kMaxCount || !isUsableName(trimmed, m_staged.names)) {
+    if (trimmed.isEmpty()) {
+        return QCoreApplication::translate("phosphor", "Enter a name");
+    }
+    if (trimmed.toUtf8().size() > kMaxNameBytes) {
+        return QCoreApplication::translate("phosphor", "This name is too long");
+    }
+    const qsizetype taken = m_staged.names.indexOf(trimmed);
+    if (taken >= 0 && taken != index) {
+        return QCoreApplication::translate("phosphor", "A different workspace has this name");
+    }
+    if (index < 0 && m_staged.names.size() >= kMaxCount) {
+        return QCoreApplication::translate("phosphor", "Phosphor has at most %n named workspaces", nullptr, kMaxCount);
+    }
+    return {};
+}
+
+bool WorkspacesPageController::addName(const QString& name)
+{
+    if (!refusal(name, -1).isEmpty()) {
         return false;
     }
     State next = m_staged;
-    next.names.append(trimmed);
+    next.names.append(name.trimmed());
     stage(next);
     return true;
 }
 
 bool WorkspacesPageController::renameAt(int index, const QString& name)
 {
-    if (index < 0 || index >= m_staged.names.size()) {
-        return false;
-    }
-    const QString trimmed = name.trimmed();
-    if (trimmed == m_staged.names.at(index)) {
-        return true;
-    }
-    if (!isUsableName(trimmed, m_staged.names)) {
+    if (index < 0 || index >= m_staged.names.size() || !refusal(name, index).isEmpty()) {
         return false;
     }
     State next = m_staged;
-    next.names[index] = trimmed;
+    next.names[index] = name.trimmed();
     stage(next);
     return true;
 }

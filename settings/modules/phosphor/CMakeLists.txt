@@ -77,6 +77,8 @@ qt_add_qml_module(phosphor_control_module_qml
         qml/SwitchRow.qml
         qml/ValueList.qml
         qml/ValueListRow.qml
+        qml/WorkspacesBehaviorTab.qml
+        qml/WorkspacesNamedTab.qml
         qml/WorkspacesPage.qml
         qml/XwaylandPage.qml
 )

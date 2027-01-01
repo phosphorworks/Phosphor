@@ -1,14 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The tabs and sections of the settings module that show on pages of the placement module, without that module.
-// test_phase14_control_module_placement loads both modules.
+// The tabs and sections of the settings module that show on pages of the placement module, without that module. The
+// page Workspaces is here too, which the placement module has for other desktops. test_phase14_control_module_placement
+// loads both modules.
 
 #include <gesturesdomain.h>
 #include <phosphorconfigstore.h>
 #include <phosphoripcbridge.h>
 #include <screensdomain.h>
 #include <shareddomain.h>
+#include <workspacespagecontroller.h>
 
 #include "ControlModulePage.h"
 
@@ -221,7 +223,8 @@ private Q_SLOTS:
               QStringLiteral("NameField.qml"), QStringLiteral("ScreenArrangement.qml"),
               QStringLiteral("ScreensArrangeTab.qml"), QStringLiteral("ScreensColorTab.qml"),
               QStringLiteral("GesturesEdgesTab.qml"), QStringLiteral("GesturesTouchpadSection.qml"),
-              QStringLiteral("ValueListRow.qml")}) {
+              QStringLiteral("ValueListRow.qml"), QStringLiteral("WorkspacesPage.qml"),
+              QStringLiteral("WorkspacesBehaviorTab.qml"), QStringLiteral("WorkspacesNamedTab.qml")}) {
             QFile file(folder.filePath(name));
             QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(name));
             const QString text = QString::fromUtf8(file.readAll());
@@ -696,6 +699,170 @@ private Q_SLOTS:
         QVERIFY(QMetaObject::invokeMethod(dragging, "toggled"));
         QVERIFY(!gestures.dndEdgeWorkspaceSwitch());
         QTRY_VERIFY(!item(QStringLiteral("dndEdgeDelayMsControl"))->isEnabled());
+        host.verifyNoWarnings();
+    }
+
+    void workspacesPage()
+    {
+        QTemporaryDir dir;
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        WorkspacesPageController workspaces(QStringLiteral("phosphor:workspaces"), &store);
+        PhosphorControl::ApplicationController app;
+        PageHost host;
+        host.load(QStringLiteral("WorkspacesPage.qml"), &workspaces, &app);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        const auto item = [&host](const QString& name) {
+            return PageHost::findQuickItem(host.page, name);
+        };
+        const auto click = [&item](const QString& name) {
+            QQuickItem* const button = item(name);
+            return button && button->isVisible() && button->isEnabled() && QMetaObject::invokeMethod(button, "clicked");
+        };
+        host.verifyCentered(1100);
+        host.verifyCentered(920);
+        const QStringList anchors = manifestAnchorsForPage(QStringLiteral("workspaces"));
+        QCOMPARE(anchors.size(), 5);
+        host.verifyAnchors(anchors);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QQuickItem* const tabs = item(QStringLiteral("workspacesTabSlot"));
+        QVERIFY(tabs);
+        QVERIFY(
+            QMetaObject::invokeMethod(host.page, "revealAnchor", Q_ARG(QVariant, QStringLiteral("dynamicWorkspaces"))));
+        QCOMPARE(tabs->property("currentTabId").toString(), QStringLiteral("behavior"));
+
+        // The number shows only when the user chooses it.
+        QQuickItem* const count = item(QStringLiteral("workspaceCountRow"));
+        QQuickItem* const dynamic = item(QStringLiteral("dynamicWorkspacesControl"));
+        QVERIFY(count && dynamic);
+        QVERIFY(!count->isVisible());
+        QVERIFY(dynamic->setProperty("checked", false));
+        QVERIFY(QMetaObject::invokeMethod(dynamic, "toggled"));
+        QVERIFY(!workspaces.dynamic());
+        QTRY_VERIFY(count->isVisible());
+        QQuickItem* const number = item(QStringLiteral("workspaceCountControl"));
+        QVERIFY(number->setProperty("value", 7));
+        QVERIFY(QMetaObject::invokeMethod(number, "valueModified"));
+        QCOMPARE(workspaces.count(), 7);
+        QVERIFY(QMetaObject::invokeMethod(count, "reset"));
+        QCOMPARE(workspaces.count(), 4);
+        QVERIFY(QMetaObject::invokeMethod(item(QStringLiteral("workspacesPerScreenControl")), "picked",
+                                          Q_ARG(QVariant, true)));
+        QVERIFY(workspaces.perOutput());
+        QVERIFY(
+            QMetaObject::invokeMethod(item(QStringLiteral("workspaceWrapControl")), "picked", Q_ARG(QVariant, true)));
+        QVERIFY(workspaces.wrap());
+
+        // Named workspaces
+        QVERIFY(
+            QMetaObject::invokeMethod(host.page, "revealAnchor", Q_ARG(QVariant, QStringLiteral("namedWorkspaces"))));
+        QTRY_COMPARE(tabs->property("currentTabId").toString(), QStringLiteral("named"));
+        QQuickItem* const empty = item(QStringLiteral("noNamedWorkspaces"));
+        QQuickItem* const field = item(QStringLiteral("newWorkspaceName"));
+        QQuickItem* const add = item(QStringLiteral("newWorkspaceAdd"));
+        QQuickItem* const refusal = item(QStringLiteral("newWorkspaceRefusal"));
+        QVERIFY(empty && field && add && refusal);
+        QTRY_VERIFY(empty->isVisible());
+        QVERIFY(!add->isEnabled() && !refusal->isVisible());
+        for (const QString& name : {QStringLiteral("Code"), QStringLiteral("Web"), QStringLiteral("Chat")}) {
+            QVERIFY(field->setProperty("text", name));
+            QVERIFY(click(QStringLiteral("newWorkspaceAdd")));
+            QCOMPARE(field->property("text").toString(), QString());
+        }
+        QTRY_VERIFY(!empty->isVisible());
+        QCOMPARE(workspaces.names(),
+                 (QStringList{QStringLiteral("Code"), QStringLiteral("Web"), QStringLiteral("Chat")}));
+
+        // A name that exists gives the reason at once, and it goes when the other workspace goes.
+        QVERIFY(field->setProperty("text", QStringLiteral(" Web ")));
+        QTRY_VERIFY(refusal->isVisible());
+        QCOMPARE(refusal->property("text").toString(), QStringLiteral("A different workspace has this name"));
+        QVERIFY(!add->isEnabled());
+        QVERIFY(workspaces.renameAt(1, QStringLiteral("Mail")));
+        QTRY_VERIFY(!refusal->isVisible());
+        QVERIFY(field->setProperty("text", QString()));
+
+        // A row keeps its state while it moves.
+        QQuickItem* const mail = item(QStringLiteral("namedWorkspace1"));
+        QVERIFY(mail);
+        QCOMPARE(mail->property("text").toString(), QStringLiteral("Mail"));
+        QVERIFY(mail->setProperty("expanded", true));
+        QVERIFY(QMetaObject::invokeMethod(mail, "moved", Q_ARG(int, -5)));
+        QCOMPARE(workspaces.names(),
+                 (QStringList{QStringLiteral("Mail"), QStringLiteral("Code"), QStringLiteral("Chat")}));
+        QCOMPARE(item(QStringLiteral("namedWorkspace0")), mail);
+        QVERIFY(mail->property("expanded").toBool());
+        QVERIFY(QMetaObject::invokeMethod(mail, "moved", Q_ARG(int, 1)));
+        QCOMPARE(workspaces.names(),
+                 (QStringList{QStringLiteral("Code"), QStringLiteral("Mail"), QStringLiteral("Chat")}));
+        QCOMPARE(item(QStringLiteral("namedWorkspace1")), mail);
+
+        // A name that the workspace cannot have gives the old one back.
+        QQuickItem* const name = item(QStringLiteral("namedWorkspaceName1"));
+        QVERIFY(name);
+        QVERIFY(name->setProperty("text", QStringLiteral("Chat")));
+        QVERIFY(QMetaObject::invokeMethod(name, "editingFinished"));
+        QCOMPARE(name->property("errorText").toString(), QStringLiteral("A different workspace has this name"));
+        QCOMPARE(name->property("text").toString(), QStringLiteral("Mail"));
+        QVERIFY(name->setProperty("text", QStringLiteral("Music")));
+        QVERIFY(QMetaObject::invokeMethod(name, "editingFinished"));
+        QCOMPARE(name->property("errorText").toString(), QString());
+        QCOMPARE(workspaces.names().at(1), QStringLiteral("Music"));
+        QCOMPARE(item(QStringLiteral("namedWorkspace1")), mail);
+
+        // The keys stay at the same place, and go to the field for a new name with the last row.
+        host.window->requestActivate();
+        QTRY_VERIFY(host.window->isActive());
+        const auto remove = [&](int index) {
+            item(QStringLiteral("namedWorkspaceRemove") + QString::number(index))->forceActiveFocus(Qt::TabFocusReason);
+            return click(QStringLiteral("namedWorkspaceRemove") + QString::number(index));
+        };
+        QVERIFY(remove(1));
+        QCOMPARE(workspaces.names(), (QStringList{QStringLiteral("Code"), QStringLiteral("Chat")}));
+        QTRY_VERIFY(item(QStringLiteral("namedWorkspaceRemove1"))->hasActiveFocus());
+        QVERIFY(remove(1));
+        QTRY_VERIFY(item(QStringLiteral("namedWorkspaceRemove0"))->hasActiveFocus());
+        QVERIFY(remove(0));
+        QVERIFY(workspaces.names().isEmpty());
+        QTRY_VERIFY(field->hasActiveFocus());
+        QTRY_VERIFY(empty->isVisible());
+        workspaces.discard();
+        host.verifyNoWarnings();
+    }
+
+    void workspacePictures()
+    {
+        const QString folder = qEnvironmentVariable("PHOSPHOR_W3_SHOT_DIR");
+        if (folder.isEmpty()) {
+            return;
+        }
+        QTemporaryDir dir;
+        PhosphorConfigStore store(dir.filePath(QStringLiteral("config.json")));
+        WorkspacesPageController workspaces(QStringLiteral("phosphor:workspaces"), &store);
+        PhosphorControl::ApplicationController app;
+        PageHost host;
+        host.load(QStringLiteral("WorkspacesPage.qml"), &workspaces, &app);
+        QTRY_VERIFY(PageHost::findQuickItem(host.page, QStringLiteral("workspacesTabSlot")));
+        host.captureShots(QStringLiteral("workspaces-behavior"), folder, 420);
+        workspaces.setDynamic(false);
+        workspaces.setWrap(true);
+        host.captureShots(QStringLiteral("workspaces-behavior-fixed"), folder, 420);
+        QVERIFY(
+            QMetaObject::invokeMethod(host.page, "revealAnchor", Q_ARG(QVariant, QStringLiteral("namedWorkspaces"))));
+        host.captureShots(QStringLiteral("workspaces-named-none"), folder, 520);
+        for (const QString& name : {QStringLiteral("Code"), QStringLiteral("Web"), QStringLiteral("Chat")}) {
+            QVERIFY(workspaces.addName(name));
+        }
+        QQuickItem* row = nullptr;
+        QTRY_VERIFY((row = PageHost::findQuickItem(host.page, QStringLiteral("namedWorkspace0"))));
+        QVERIFY(row->setProperty("expanded", true));
+        host.captureShots(QStringLiteral("workspaces-named"), folder, 520);
+        QQuickItem* const field = PageHost::findQuickItem(host.page, QStringLiteral("newWorkspaceName"));
+        QVERIFY(field && field->setProperty("text", QStringLiteral("Code")));
+        host.captureShots(QStringLiteral("workspaces-named-taken"), folder, 520);
         host.verifyNoWarnings();
     }
 

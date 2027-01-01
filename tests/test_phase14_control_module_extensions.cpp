@@ -254,6 +254,7 @@ private Q_SLOTS:
             const PhosphorControl::ModulePageMetadata* const page = meta.page(id);
             return page && page->category == category && page->order == order;
         };
+        QVERIFY(hasPlace(QStringLiteral("workspaces"), QStringLiteral("window-management"), 30));
         QVERIFY(hasPlace(QStringLiteral("keyboard"), QStringLiteral("input"), 20));
         QVERIFY(hasPlace(QStringLiteral("pointer"), QStringLiteral("input"), 30));
         QVERIFY(hasPlace(QStringLiteral("accessibility"), QStringLiteral("system"), 10));

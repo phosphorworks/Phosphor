@@ -1612,6 +1612,13 @@ private Q_SLOTS:
         QVERIFY(!workspaces.addName(QStringLiteral("  ")));
         QVERIFY(!workspaces.renameAt(1, QStringLiteral("Code")));
         QVERIFY(workspaces.renameAt(1, QStringLiteral("Mail")));
+        QCOMPARE(workspaces.refusal(QStringLiteral(" "), -1), QStringLiteral("Enter a name"));
+        QCOMPARE(workspaces.refusal(QStringLiteral(" Code"), -1),
+                 QStringLiteral("A different workspace has this name"));
+        QCOMPARE(workspaces.refusal(QStringLiteral("Code"), 0), QString());
+        QCOMPARE(workspaces.refusal(QString(WorkspacesPageController::kMaxNameBytes, QLatin1Char('a')), -1), QString());
+        QCOMPARE(workspaces.refusal(QString(WorkspacesPageController::kMaxNameBytes + 1, QLatin1Char('a')), -1),
+                 QStringLiteral("This name is too long"));
         QVERIFY(workspaces.move(1, 0));
         QVERIFY(workspaces.isDirty());
         workspaces.apply();
@@ -1627,6 +1634,14 @@ private Q_SLOTS:
         workspaces.apply();
         QVERIFY(mgr.reload());
         QCOMPARE(mgr.data().workspaces, (WorkspaceConfig{.dynamic = true, .count = 4}));
+        for (int number = 1; number <= WorkspacesPageController::kMaxCount; ++number) {
+            QVERIFY(workspaces.addName(QString::number(number)));
+        }
+        QCOMPARE(workspaces.refusal(QStringLiteral("One more"), -1),
+                 QStringLiteral("Phosphor has at most 32 named workspaces"));
+        QVERIFY(!workspaces.addName(QStringLiteral("One more")));
+        QVERIFY(workspaces.renameAt(31, QStringLiteral("One more")));
+        workspaces.discard();
 
         QVERIFY(isValidEnvironmentName(QStringLiteral("MY_FLAG")));
         QVERIFY(!isValidEnvironmentName(QStringLiteral("PHOSPHOR_PLACEMENT_SOCKET")));

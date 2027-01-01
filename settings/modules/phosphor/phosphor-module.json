@@ -42,6 +42,8 @@
             "Id": "workspaces",
             "Name": "Workspaces",
             "Icon": "tray",
+            "Category": "window-management",
+            "Order": 30,
             "Keywords": ["workspace", "desktop", "dynamic", "count", "name", "screen", "wrap"],
             "Anchors": ["dynamicWorkspaces", "workspaceCount", "workspacesPerScreen", "workspaceWrap", "namedWorkspaces"]
         },
@@ -311,7 +313,7 @@
         {"Page": "workspaces", "Anchor": "workspaceCount", "Title": "Number of workspaces", "Keywords": ["workspace", "desktop", "count", "fixed", "number"]},
         {"Page": "workspaces", "Anchor": "workspaceWrap", "Title": "After the last workspace", "Keywords": ["workspace", "wrap", "cycle", "first", "last"]},
         {"Page": "workspaces", "Anchor": "dynamicWorkspaces", "Title": "Dynamic workspaces", "Keywords": ["workspace", "desktop", "dynamic", "empty", "count"]},
-        {"Page": "workspaces", "Anchor": "workspacesPerScreen", "Title": "Workspaces for each screen", "Keywords": ["workspace", "screen", "monitor", "output"]},
+        {"Page": "workspaces", "Anchor": "workspacesPerScreen", "Title": "Workspaces across screens", "Keywords": ["workspace", "screen", "monitor", "output"]},
         {"Page": "workspaces", "Anchor": "namedWorkspaces", "Title": "Named workspaces", "Keywords": ["workspace", "name", "order"]},
         {"Page": "decorations", "Anchor": "decorationMode", "Title": "Window decoration mode", "Keywords": ["ssd", "csd", "titlebar", "border", "decoration"]},
         {"Page": "appearance", "Anchor": "fixedWidthFont", "Title": "Fixed-width font", "Keywords": ["font", "monospace", "fixed-width", "size"]},
