@@ -150,6 +150,7 @@ struct CustomShaderDrawData
     bool useStaticBackdrop = false; ///< Bind output static backdrop texture when true
     bool useSharedBlurredBackdrop =
         false; ///< Bind output shared Dual-Kawase blur texture to iChannel6 (Tier 1 glass lift)
+    bool usesHighlights = false; ///< The pack can draw light that is brighter than white
     bool needsAudio = false; ///< Bind audio spectrum texture at binding 10
     bool isReversed = false; ///< iIsReversed (1 on reverse legs)
     bool hasOldWindow = false; ///< iHasOldWindow (1 when uOldWindow is bound)
@@ -586,6 +587,8 @@ struct OffscreenPassPlan
     OutputId output;
     PassColors colors = PassColors::Srgb;
     OutputId colorOutput; ///< The HDR output that the colors are for, when it is not @ref output
+    /// The colors include what is below the windows, so they are opaque, and alpha is only the coverage of the windows.
+    bool hasCoverageAlpha = false;
     /// Optional scene node for per-(node, output) mixed-DPI render target cache keying.
     NodeId cacheNode;
     std::uint32_t targetId = 0;

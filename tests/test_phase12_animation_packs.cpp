@@ -396,11 +396,18 @@ struct PackScene
     }
 
     /// The GPU must be ready. @p packs are ready to draw afterwards.
-    bool init(bool hdr, const QStringList& packs)
+    bool init(bool hdr, const QStringList& packs, bool twoOutputs = false)
     {
         OutputSpec spec = makeOutputSpec(kWidth, kHeight);
         spec.hdrCapable = true;
-        if (!comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p12-pack-scene")
+        std::vector<OutputSpec> specs{spec};
+        if (twoOutputs) {
+            spec.name = "HEADLESS-2";
+            spec.x = kWidth;
+            spec.hasExplicitPosition = true;
+            specs.push_back(spec);
+        }
+        if (!comp.init(std::make_unique<HeadlessBackend>(std::move(specs)), "phosphor-p12-pack-scene")
             || !renderer.init(&gpu)) {
             return false;
         }
@@ -408,7 +415,9 @@ struct PackScene
         comp.setDecorationMode(DecorationMode::ClientSide);
         comp.setClockOverrideNs(simNs);
         renderer.attachCompositor(comp);
-        renderer.onOutputAdded(out, kWidth, kHeight);
+        for (const OutputId id : comp.outputs().ids()) {
+            renderer.onOutputAdded(id, kWidth, kHeight);
+        }
         motion.attachCompositor(comp);
         controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
         controller.attach(comp, renderer, motion);
@@ -425,11 +434,70 @@ struct PackScene
     /// The pixel at @p x, @p y in the values that the output gets, after a frame.
     QColor shown(int x, int y)
     {
+        return renderer.renderFrame(comp, ++frameMs, true) != 0 ? pixel(out, x, y) : QColor();
+    }
+
+    /// The pixel at @p x, @p y of the last frame of @p output.
+    QColor pixel(OutputId output, int x, int y)
+    {
         QImage image;
-        if (renderer.renderFrame(comp, ++frameMs, true) != 1 || !renderer.captureOutput(comp, out, image)) {
-            return {};
+        return renderer.captureOutput(comp, output, image) ? image.pixelColor(x, y) : QColor();
+    }
+
+    /// Starts @p event for @p view, which @p pack draws. The view must look the same as at rest in the next frame.
+    bool start(const QString& event, const QString& pack, ViewId view)
+    {
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 200;
+        cfg.layoutTransitionMs = 200;
+        cfg.workspaceSwitchMs = 200;
+        comp.setEffectsConfig(cfg);
+        if (event == QLatin1StringView("focus")) {
+            assignPack(motion, PhosphorAnimation::ProfilePaths::WindowFocus, pack);
+            controller.syncCompositorFlags();
+            comp.focusView(view);
+            advanceSim(comp, simNs, 199);
+            return comp.activeTransform2DForView(view) != nullptr;
         }
-        return image.pixelColor(x, y);
+        if (event == QLatin1StringView("close")) {
+            assignPack(motion, PhosphorAnimation::ProfilePaths::WindowClose, pack);
+            controller.syncCompositorFlags();
+            const bool hasGhost = comp.spawnCloseGhostIfEligible(view).isValid();
+            comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
+            return hasGhost;
+        }
+        if (event == QLatin1StringView("morph")) {
+            for (const QString& path :
+                 {PhosphorAnimation::ProfilePaths::WindowPlaceIn, PhosphorAnimation::ProfilePaths::WindowPlaceOut,
+                  PhosphorAnimation::ProfilePaths::WindowLayoutSwitch}) {
+                assignPack(motion, path, pack);
+            }
+            controller.syncCompositorFlags();
+            RectI taller = comp.views().hot(view)->geometry;
+            taller.y -= 10;
+            taller.height += 20;
+            if (!comp.setViewGeometry(view, taller, false)) {
+                return false;
+            }
+            advanceSim(comp, simNs, 60);
+            return comp.activeLayoutCrossfadeForView(view) != nullptr;
+        }
+        if (event == QLatin1StringView("peek")) {
+            assignPack(motion, PhosphorAnimation::ProfilePaths::DesktopPeek, pack);
+            comp.setDesktopPeek(true);
+            advanceSim(comp, simNs, 1);
+            return comp.isDesktopPeekActive();
+        }
+        assignPack(motion, PhosphorAnimation::ProfilePaths::ScrollingView, pack);
+        comp.setViewFloating(view, false);
+        motion.tickOutputClock(out, simNs, 60.0);
+        if (!motion.applyStripBatchDelta(out, 60.0, /*verticalAxis=*/false, RectI{0, 0, kWidth, kHeight})) {
+            return false;
+        }
+        simNs += 32'000'000ULL;
+        comp.setClockOverrideNs(simNs);
+        return motion.advanceStripAnimations(comp, simNs);
     }
 };
 
@@ -1031,8 +1099,7 @@ private Q_SLOTS:
             OutputFramePlan plan(comp.frameArena().resource());
             buildOutputFramePlan(comp, outId, full, SoftwareCursorState{}, DebugRenderMode::None,
                                  comp.backgroundColor(), comp.frameArena(), plan);
-            FramePlan framePlan(comp.frameArena().resource());
-            controller.augmentOutputPlan(comp, framePlan, plan);
+            controller.augmentOutputPlan(comp, plan);
             return plan.customShaderDraws.size() == 1 ? std::optional(plan.customShaderDraws.front()) : std::nullopt;
         };
         QVERIFY(comp.setViewGeometry(vid, RectI{180, 80, 100, 80}, false, true, false));
@@ -1153,8 +1220,7 @@ private Q_SLOTS:
             OutputFramePlan plan(comp.frameArena().resource());
             buildOutputFramePlan(comp, outId, full, SoftwareCursorState{}, DebugRenderMode::None,
                                  comp.backgroundColor(), comp.frameArena(), plan);
-            FramePlan framePlan(comp.frameArena().resource());
-            controller.augmentOutputPlan(comp, framePlan, plan);
+            controller.augmentOutputPlan(comp, plan);
             QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
             const CustomShaderDrawData& draw = plan.customShaderDraws.front();
             QCOMPARE_LE(std::abs(draw.oldAnchorRectInTexture[2] - draw.anchorRectInTexture[2]), 0.001f);
@@ -1251,8 +1317,7 @@ private Q_SLOTS:
             OutputFramePlan plan(comp.frameArena().resource());
             buildOutputFramePlan(comp, nextOut, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
                                  comp.backgroundColor(), comp.frameArena(), plan);
-            FramePlan framePlan(comp.frameArena().resource());
-            controller.augmentOutputPlan(comp, framePlan, plan);
+            controller.augmentOutputPlan(comp, plan);
             QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
             QVERIFY(std::ranges::none_of(plan.draws, [](const QuadDrawItem& item) {
                 return item.op == DrawOpKind::ExternalTexture;
@@ -1278,8 +1343,7 @@ private Q_SLOTS:
             OutputFramePlan plan(comp.frameArena().resource());
             buildOutputFramePlan(comp, nextOut, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
                                  comp.backgroundColor(), comp.frameArena(), plan);
-            FramePlan framePlan(comp.frameArena().resource());
-            controller.augmentOutputPlan(comp, framePlan, plan);
+            controller.augmentOutputPlan(comp, plan);
             QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
         }
         QTRY_VERIFY(gpu.canStartNextFrame());
@@ -1368,8 +1432,7 @@ private Q_SLOTS:
         OutputFramePlan plan(comp.frameArena().resource());
         buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None, comp.backgroundColor(),
                              comp.frameArena(), plan);
-        FramePlan framePlan(comp.frameArena().resource());
-        controller.augmentOutputPlan(comp, framePlan, plan);
+        controller.augmentOutputPlan(comp, plan);
         QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
         const CustomShaderDrawData& cd = plan.customShaderDraws.front();
         const std::array<float, 4> expected{static_cast<float>(kLeft) / kSurfaceW, static_cast<float>(kTop) / kSurfaceH,
@@ -1489,8 +1552,7 @@ private Q_SLOTS:
             OutputFramePlan plan(comp.frameArena().resource());
             buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
                                  comp.backgroundColor(), comp.frameArena(), plan);
-            FramePlan framePlan(comp.frameArena().resource());
-            controller.augmentOutputPlan(comp, framePlan, plan);
+            controller.augmentOutputPlan(comp, plan);
             QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
             const CustomShaderDrawData& cd = plan.customShaderDraws.front();
             constexpr float kCanvasW = kLeft + kFrameW + kRight;
@@ -1647,8 +1709,7 @@ private Q_SLOTS:
             OutputFramePlan plan(comp.frameArena().resource());
             buildOutputFramePlan(comp, outId, fullDmg, SoftwareCursorState{}, DebugRenderMode::None,
                                  comp.backgroundColor(), comp.frameArena(), plan);
-            FramePlan framePlan(comp.frameArena().resource());
-            controller.augmentOutputPlan(comp, framePlan, plan);
+            controller.augmentOutputPlan(comp, plan);
             QCOMPARE(plan.customShaderDraws.size(), std::size_t{1});
             const CustomShaderDrawData& cd = plan.customShaderDraws.front();
             constexpr float kCanvasW = kLeft + kFrameW + kRight;
@@ -1994,17 +2055,20 @@ private Q_SLOTS:
         QTest::addColumn<QString>("pack");
         QTest::addColumn<bool>("hdr");
         QTest::addColumn<bool>("isP3");
+        QTest::addColumn<int>("pictures"); // The conversions for the pack. A saved window needs none.
         for (const char* const output : {"SDR", "HDR", "HDR with Display P3"}) {
             const bool isP3 = QLatin1StringView(output) == QLatin1StringView("HDR with Display P3");
             const bool hdr = isP3 || QLatin1StringView(output) == QLatin1StringView("HDR");
-            QTest::addRow("focus on %s", output) << QStringLiteral("focus") << QStringLiteral("fade") << hdr << isP3;
-            QTest::addRow("close on %s", output) << QStringLiteral("close") << QStringLiteral("fade") << hdr << isP3;
+            QTest::addRow("focus on %s", output)
+                << QStringLiteral("focus") << QStringLiteral("fade") << hdr << isP3 << 1;
+            QTest::addRow("close on %s", output)
+                << QStringLiteral("close") << QStringLiteral("fade") << hdr << isP3 << 0;
             QTest::addRow("morph on %s", output)
-                << QStringLiteral("morph") << QStringLiteral("window-morph") << hdr << isP3;
+                << QStringLiteral("morph") << QStringLiteral("window-morph") << hdr << isP3 << 1;
             QTest::addRow("peek on %s", output)
-                << QStringLiteral("peek") << QStringLiteral("desktop-fade") << hdr << isP3;
+                << QStringLiteral("peek") << QStringLiteral("desktop-fade") << hdr << isP3 << (hdr ? 2 : 0);
             QTest::addRow("strip on %s", output)
-                << QStringLiteral("strip") << QStringLiteral("strip-motion-blur") << hdr << isP3;
+                << QStringLiteral("strip") << QStringLiteral("strip-motion-blur") << hdr << isP3 << (hdr ? 2 : 0);
         }
     }
 
@@ -2037,51 +2101,168 @@ private Q_SLOTS:
         comp.focusView(ViewId{});
         const QColor rest = scene.shown(120, 80);
 
+        QVERIFY(scene.start(event, pack, view));
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const std::uint64_t picturesBefore = scene.renderer.stats().packPictures;
+        const QColor now = scene.shown(120, 80);
+        QCOMPARE_GT(scene.controller.augmentedDrawCount(), drawsBefore);
+        QVERIFY2(isSameColor(now, rest, 3), describe(now, rest).constData());
+        QFETCH(const int, pictures);
+        QCOMPARE(scene.renderer.stats().packPictures - picturesBefore, static_cast<std::uint64_t>(pictures));
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aTabPackKeepsTheColorsOfAnHdrWindow_data()
+    {
+        QTest::addColumn<QString>("pack");
+        QTest::addColumn<bool>("hdr");
+        for (const QString& pack :
+             {QStringLiteral("tab-fade"), QStringLiteral("phosphor-iris"), QStringLiteral("phosphor-transfer")}) {
+            QTest::addRow("%s on SDR", qPrintable(pack)) << pack << false;
+            QTest::addRow("%s on HDR", qPrintable(pack)) << pack << true;
+        }
+    }
+
+    void aTabPackKeepsTheColorsOfAnHdrWindow()
+    {
+        QFETCH(const QString, pack);
+        QFETCH(const bool, hdr);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(hdr, {pack}));
+        Compositor& comp = scene.comp;
+        TabIndicatorConfig indicator = comp.tabIndicatorConfig();
+        indicator.enabled = false;
+        comp.setTabIndicatorConfig(indicator);
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            for (ShmWindow& win : windows) {
+                win.destroy();
+            }
+        });
+        for (ShmWindow& win : windows) {
+            QVERIFY(win.createAndMap(scene.client, comp, 180, 120, 0xFFB08860u));
+        }
+        const std::vector<ViewId> views(comp.views().ids().begin(), comp.views().ids().end());
+        QCOMPARE(views.size(), std::size_t{2});
+        for (const ViewId view : views) {
+            QVERIFY(comp.setViewGeometry(view, RectI{30, 20, 180, 120}, false, true, true));
+        }
+        makeWindowsHdr(comp);
+        const TabGroupId group = comp.createTabGroup(views[0]);
+        QVERIFY(group.isValid() && comp.addViewToTabGroup(group, views[1]) && comp.activateTabInGroup(group, views[0]));
+        const QColor rest = scene.shown(120, 80);
         EffectsConfig cfg = comp.effectsConfig();
         cfg.animationsEnabled = true;
-        cfg.windowAnimMs = 200;
-        cfg.layoutTransitionMs = 200;
-        cfg.workspaceSwitchMs = 200;
+        cfg.windowAnimMs = 1000;
         comp.setEffectsConfig(cfg);
-        if (event == QLatin1StringView("focus")) {
-            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowFocus, pack);
-            scene.controller.syncCompositorFlags();
-            comp.focusView(view);
-            advanceSim(comp, scene.simNs, 199);
-        } else if (event == QLatin1StringView("close")) {
-            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowClose, pack);
-            scene.controller.syncCompositorFlags();
-            QVERIFY(comp.spawnCloseGhostIfEligible(view).isValid());
-            comp.scene().setEnabled(comp.views().hot(view)->viewRootNode, false);
-        } else if (event == QLatin1StringView("morph")) {
-            for (const QString& path :
-                 {PhosphorAnimation::ProfilePaths::WindowPlaceIn, PhosphorAnimation::ProfilePaths::WindowPlaceOut,
-                  PhosphorAnimation::ProfilePaths::WindowLayoutSwitch}) {
-                assignPack(scene.motion, path, pack);
-            }
-            scene.controller.syncCompositorFlags();
-            QVERIFY(comp.setViewGeometry(view, RectI{-180, 10, 600, 140}, false));
-            advanceSim(comp, scene.simNs, 60);
-            QVERIFY(comp.activeLayoutCrossfadeForView(view) != nullptr);
-        } else if (event == QLatin1StringView("peek")) {
-            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::DesktopPeek, pack);
-            comp.setDesktopPeek(true);
-            advanceSim(comp, scene.simNs, 1);
-            QVERIFY(comp.isDesktopPeekActive());
-        } else {
-            assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingView, pack);
-            comp.setViewFloating(view, false);
-            scene.motion.tickOutputClock(scene.out, scene.simNs, 60.0);
-            QVERIFY(scene.motion.applyStripBatchDelta(scene.out, 60.0, /*verticalAxis=*/false,
-                                                      RectI{0, 0, PackScene::kWidth, PackScene::kHeight}));
-            scene.simNs += 32'000'000ULL;
-            comp.setClockOverrideNs(scene.simNs);
-            QVERIFY(scene.motion.advanceStripAnimations(comp, scene.simNs));
-        }
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingTabSwitch, pack);
+        QVERIFY(comp.activateTabInGroup(group, views[1]));
+        // The effect has passed the middle of the tab, and the pack still draws it.
+        advanceSim(comp, scene.simNs, 700);
+        QVERIFY(comp.activeTabSwitchForView(views[1]) != nullptr);
         const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
         const QColor now = scene.shown(120, 80);
         QCOMPARE_GT(scene.controller.augmentedDrawCount(), drawsBefore);
         QVERIFY2(isSameColor(now, rest, 3), describe(now, rest).constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aPackBlendsATranslucentWindowAsTheDesktopDoes_data()
+    {
+        QTest::addColumn<QString>("event");
+        QTest::addColumn<QString>("pack");
+        QTest::addColumn<bool>("hdr");
+        for (const bool hdr : {false, true}) {
+            const char* const output = hdr ? "HDR" : "SDR";
+            QTest::addRow("peek on %s", output) << QStringLiteral("peek") << QStringLiteral("desktop-fade") << hdr;
+            QTest::addRow("strip on %s", output)
+                << QStringLiteral("strip") << QStringLiteral("strip-motion-blur") << hdr;
+        }
+    }
+
+    void aPackBlendsATranslucentWindowAsTheDesktopDoes()
+    {
+        QFETCH(const QString, event);
+        QFETCH(const QString, pack);
+        QFETCH(const bool, hdr);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(hdr, {pack}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({0.9f, 0.7f, 0.5f, 1.0f});
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+        });
+        QVERIFY(win.createAndMap(scene.client, comp, 600, 120, 0x80000020u));
+        const ViewId view = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(view, RectI{-180, 20, 600, 120}, false, true, true));
+        const QColor rest = scene.shown(120, 80);
+        QVERIFY(scene.start(event, pack, view));
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QColor now = scene.shown(120, 80);
+        QCOMPARE_GT(scene.controller.augmentedDrawCount(), drawsBefore);
+        QVERIFY2(isSameColor(now, rest, 2), describe(now, rest).constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aPackKeepsTheColorsOnEachOfTwoOutputs_data()
+    {
+        QTest::addColumn<QString>("event");
+        QTest::addColumn<QString>("pack");
+        QTest::addColumn<bool>("isSecondHdr");
+        for (const bool isSecondHdr : {false, true}) {
+            const char* const second = isSecondHdr ? "a brighter HDR output" : "an SDR output";
+            QTest::addRow("focus with %s", second) << QStringLiteral("focus") << QStringLiteral("fade") << isSecondHdr;
+            QTest::addRow("close with %s", second) << QStringLiteral("close") << QStringLiteral("fade") << isSecondHdr;
+            QTest::addRow("close without a pack with %s", second)
+                << QStringLiteral("close") << QString() << isSecondHdr;
+            QTest::addRow("morph with %s", second)
+                << QStringLiteral("morph") << QStringLiteral("window-morph") << isSecondHdr;
+            QTest::addRow("morph without a pack with %s", second)
+                << QStringLiteral("morph") << QString() << isSecondHdr;
+        }
+    }
+
+    void aPackKeepsTheColorsOnEachOfTwoOutputs()
+    {
+        QFETCH(const QString, event);
+        QFETCH(const QString, pack);
+        QFETCH(const bool, isSecondHdr);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(/*hdr=*/true, pack.isEmpty() ? QStringList{} : QStringList{pack}, /*twoOutputs=*/true));
+        Compositor& comp = scene.comp;
+        const OutputId second = comp.outputs().ids().back();
+        QVERIFY(second != scene.out);
+        QVERIFY(comp.setOutputHdr(second, isSecondHdr));
+        if (isSecondHdr) {
+            QVERIFY(comp.setOutputSdrBrightness(second, 400.0f));
+        }
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+        });
+        // The window covers both outputs.
+        QVERIFY(win.createAndMap(scene.client, comp, 600, 120, 0xFFB08860u));
+        const ViewId view = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(view, RectI{-60, 20, 600, 120}, false, true, true));
+        makeWindowsHdr(comp);
+        comp.focusView(ViewId{});
+        const std::array<QColor, 2> rest{scene.shown(120, 80), scene.pixel(second, 120, 80)};
+        QVERIFY(!isSameColor(rest[0], rest[1], 3));
+        QVERIFY(scene.start(event, pack, view));
+        const std::array<QColor, 2> now{scene.shown(120, 80), scene.pixel(second, 120, 80)};
+        for (const std::size_t i : {0u, 1u}) {
+            QVERIFY2(isSameColor(now[i], rest[i], 3), describe(now[i], rest[i]).constData());
+        }
         QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
     }
 

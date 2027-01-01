@@ -1217,6 +1217,10 @@ target_include_directories(test_phase13b_hdr_color_yuv
     PRIVATE
         "${PHOSPHOR_TEST_GENERATED_PROTOCOLS_DIR}"
 )
+target_compile_definitions(test_phase13b_hdr_color_yuv
+    PRIVATE
+        "PHOSPHOR_SURFACE_PACKS_DIR=\"${PHOSPHOR_SURFACE_PACKS_DIR}\""
+)
 target_link_libraries(test_phase13b_hdr_color_yuv
     PRIVATE
         phosphor_core

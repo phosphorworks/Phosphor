@@ -1021,8 +1021,11 @@ bool Renderer::captureViewCompositeToTexture(Compositor& compositor, ViewId view
     const bool isForReadback = hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::Upright);
     // Two HDR outputs can show the same window with other values, so each kind of output has a picture of its own.
     if (!isForReadback && std::ranges::any_of(items, hasWideColors)) {
+        // A shader pack reads extended sRGB. Only a picture with subsurfaces needs linear light, which blends them as
+        // the scene does.
+        const PassColors encoding = items.size() == 1 ? PassColors::ExtendedSrgb : PassColors::Scene;
         compositor.outputs().forEach([&](OutputId, const OutputHot& output, const OutputCold&) {
-            const TargetColors colors = TargetColors::ofPass(&output, PassColors::Scene);
+            const TargetColors colors = TargetColors::ofPass(&output, encoding);
             CaptureTarget wide;
             if (!output.enabled || !colors.isWide()
                 || std::ranges::any_of(targets,
@@ -1758,6 +1761,7 @@ void Renderer::unregisterExternalTexture(std::uint64_t id)
     m_externalTextureCopySerial.erase(id);
     if (const auto wide = m_widePictures.find(id); wide != m_widePictures.end()) {
         for (WidePicture& picture : wide->second) {
+            m_customShaders.invalidateExternalTexture(picture.texture.get());
             if (m_device) {
                 m_device->deferredDestroy().enqueue(std::move(picture.entry.srb), m_frameSerial);
                 m_device->deferredDestroy().enqueue(std::move(picture.texture), m_frameSerial);
@@ -3474,9 +3478,10 @@ void Renderer::planPackPictures(const Compositor& compositor, std::span<const Qu
         }
     };
     const auto planOffscreen = [&](std::uint32_t id) {
-        if (const auto it = offscreenTargets.find(id); it != offscreenTargets.end()) {
+        const auto it = offscreenTargets.find(id);
+        if (it != offscreenTargets.end() && !reader.colors.takesUnchanged(it->second.source())) {
             planTexture(PackSource::Offscreen, id, it->second.rt->texture.get(), it->second.source(),
-                        QuadFormatFlags::None);
+                        it->second.hasCoverageAlpha ? QuadFormatFlags::CoverageAlpha : QuadFormatFlags::None);
         }
     };
     const auto planStatic = [&](PackSource kind) {
@@ -3887,6 +3892,7 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         OffscreenTarget target;
         target.colorOutput = off.colorOutput.isValid() ? off.colorOutput : off.output;
         target.colors = TargetColors::ofPass(compositor.outputs().hot(target.colorOutput), off.colors);
+        target.hasCoverageAlpha = off.hasCoverageAlpha;
         target.rt = acquire(target.colors.isWide() ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8);
         if (!target.rt && target.colors.isWide()) {
             // The picture without its highlights is better than none.

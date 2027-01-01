@@ -199,7 +199,8 @@ void main()
 
     vec4 c = texture(uTexture, vTexCoord);
     c = ((flags.y & 2) != 0) ? c.bgra : c;
-    bool ignoreAlpha = ((flags.y & 1) != 0);
+    bool isCoverage = ((flags.y & 16) != 0); // The colors are opaque, and alpha is a mask beside them.
+    bool ignoreAlpha = isCoverage || ((flags.y & 1) != 0);
     float rawAlpha = isnan(c.a) ? 0.0 : clamp(c.a, 0.0, 1.0);
     float alpha = ignoreAlpha ? 1.0 : rawAlpha;
     if (!(alpha > 0.0)) {
@@ -226,6 +227,11 @@ void main()
     lin = toneMapLuminance(lin, srcPeakRel, dstPeakRel, dstIsHdr);
 
     float outAlpha = alpha * mask;
-    // Bit 3: zero alpha while preserving RGB (strip backdrop base before column composite).
-    fragColor = vec4(encodeForTarget(lin) * outAlpha, ((flags.y & 8) != 0) ? 0.0 : outAlpha);
+    vec3 color = encodeForTarget(lin) * outAlpha;
+    if (isCoverage) {
+        outAlpha = rawAlpha * mask;
+    } else if ((flags.y & 8) != 0) {
+        outAlpha = 0.0; // The base of the strip, before the columns go over it.
+    }
+    fragColor = vec4(color, outAlpha);
 }

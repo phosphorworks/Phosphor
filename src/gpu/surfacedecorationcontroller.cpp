@@ -29,6 +29,7 @@
 #include <cmath>
 #include <memory_resource>
 #include <mutex>
+#include <ranges>
 
 namespace Phosphor {
 
@@ -1619,6 +1620,7 @@ void SurfaceDecorationController::populateStageCustomDraw(const Compositor& comp
     outData.frame = frameNum;
     outData.needsAudio = stage.effect.audio;
     outData.needsBackdrop = stage.effect.needsBackdrop;
+    outData.usesHighlights = stage.effect.usesHighlights;
 
     // Populate cursor position in canvas-local device pixels (or off-surface sentinel (-1, -1)).
     const RectI outLogical = surfaceOutputLogicalBounds(compositor, outputPlan.output, outputPlan);
@@ -1677,6 +1679,9 @@ bool SurfaceDecorationController::hasWideStaticBackdrop(const Compositor& compos
 {
     WideBackdrop& known = m_wideBackdrops[outputId];
     if (known.revision != compositor.staticBackdropRevision()) {
+        std::erase_if(m_wideBackdrops, [&](const auto& entry) {
+            return entry.first != outputId && !compositor.outputs().hot(entry.first);
+        });
         known.revision = compositor.staticBackdropRevision();
         known.isWide = compositor.hasWideStaticBackdrop(outputId);
     }
@@ -2279,10 +2284,15 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             return false;
         }
         const CustomShaderDrawData& cd = customDraws[static_cast<std::size_t>(item.customShaderIndex)];
-        return isWidePass(cd.sourceOffscreenTargetId) || isWidePass(cd.backdropOffscreenTargetId)
+        return cd.usesHighlights || isWidePass(cd.sourceOffscreenTargetId) || isWidePass(cd.backdropOffscreenTargetId)
             || m_renderer->externalTextureHasWideColors(cd.sourceTextureId)
             || (cd.useStaticBackdrop && hasWideStaticBackdrop(compositor, outputPlan.output))
-            || std::ranges::any_of(cd.userTextureOffscreenTargets, isWidePass);
+            || std::ranges::any_of(cd.userTextureOffscreenTargets, isWidePass)
+            || std::ranges::any_of(std::views::iota(std::size_t{0}, cd.userTextureHandles.size()),
+                                   [&](std::size_t slot) {
+                                       return !cd.userTextureIsCached[slot]
+                                           && m_renderer->externalTextureHasWideColors(cd.userTextureHandles[slot]);
+                                   });
     };
 
     std::uint32_t nextTargetId = surfaceNextOffscreenTargetId(framePlan);
@@ -3116,12 +3126,14 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
     // The sRGB picture is for screen captures and for SDR outputs. An animation on an HDR output needs the other
     // colors.
     std::vector<OutputId> wideOutputs;
-    if (hasWideContent(compositor, vh->viewRootNode)
-        || std::ranges::any_of(chain.stages,
-                               [](const ResolvedStage& stage) {
-                                   return stage.effect.usesHighlights;
-                               })
-        || (chain.anyNeedsBackdrop && outputId.isValid() && hasWideStaticBackdrop(compositor, outputId))) {
+    const bool isForReadback = hasSnapshotCaptureFlag(flags, SnapshotCaptureFlags::Upright);
+    if (!isForReadback
+        && (hasWideContent(compositor, vh->viewRootNode)
+            || std::ranges::any_of(chain.stages,
+                                   [](const ResolvedStage& stage) {
+                                       return stage.effect.usesHighlights;
+                                   })
+            || (chain.anyNeedsBackdrop && outputId.isValid() && hasWideStaticBackdrop(compositor, outputId)))) {
         std::vector<ColorImageDescription> added;
         for (const OutputId id : compositor.outputs().ids()) {
             const OutputHot* const oh = compositor.outputs().hot(id);

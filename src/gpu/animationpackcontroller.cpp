@@ -731,8 +731,7 @@ void AnimationPackController::augmentDesktopPeekPass(const Compositor& composito
     }
 }
 
-void AnimationPackController::augmentStripScrollPass(const Compositor& compositor, FramePlan& framePlan,
-                                                     OutputFramePlan& plan)
+void AnimationPackController::augmentStripScrollPass(const Compositor& compositor, OutputFramePlan& plan)
 {
     const StripScrollState* const ss = compositor.activeStripScrollForOutput(plan.output);
     if (!ss || plan.transitionFromTargetId == 0 || plan.transitionToTargetId == 0) {
@@ -807,14 +806,6 @@ void AnimationPackController::augmentStripScrollPass(const Compositor& composito
     passItem.opaque = true;
 
     plan.draws[stripDrawIdx] = passItem;
-
-    // The two pictures go only to the pack, so they get the encoding that a pack reads. Else each needs a second
-    // render target of this size for the conversion.
-    for (OffscreenPassPlan& pass : framePlan.offscreenPasses) {
-        if ((pass.targetId == stripTargetId || pass.targetId == belowTargetId) && pass.colors == PassColors::Scene) {
-            pass.colors = PassColors::ExtendedSrgb;
-        }
-    }
 }
 
 void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compositor, OutputFramePlan& plan)
@@ -1222,8 +1213,7 @@ void AnimationPackController::augmentWindowAndGhostDraws(const Compositor& compo
     }
 }
 
-void AnimationPackController::augmentOutputPlan(const Compositor& compositor, FramePlan& framePlan,
-                                                OutputFramePlan& plan)
+void AnimationPackController::augmentOutputPlan(const Compositor& compositor, OutputFramePlan& plan)
 {
     PHOSPHOR_ZONE_SCOPED_N("AnimationPackController::augmentOutputPlan");
     if (!m_renderer || !m_motion) {
@@ -1242,17 +1232,17 @@ void AnimationPackController::augmentOutputPlan(const Compositor& compositor, Fr
     }
     if (compositor.activeStripScrollForOutput(plan.output) != nullptr) {
         m_outputsWithSurfaceExtentDraw.remove(plan.output.raw);
-        augmentStripScrollPass(compositor, framePlan, plan);
+        augmentStripScrollPass(compositor, plan);
         return;
     }
     augmentWindowAndGhostDraws(compositor, plan);
 }
 
-void AnimationPackController::handleFramePlanStage(void* userData, const Compositor& compositor, FramePlan& framePlan,
-                                                   OutputFramePlan& plan)
+void AnimationPackController::handleFramePlanStage(void* userData, const Compositor& compositor,
+                                                   FramePlan& /*framePlan*/, OutputFramePlan& plan)
 {
     if (auto* self = static_cast<AnimationPackController*>(userData)) {
-        self->augmentOutputPlan(compositor, framePlan, plan);
+        self->augmentOutputPlan(compositor, plan);
     }
 }
 

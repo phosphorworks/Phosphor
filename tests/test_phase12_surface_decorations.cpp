@@ -392,6 +392,8 @@ private Q_SLOTS:
     void glassShowsTheSameBackdropOnAnHdrOutput_data();
     void glassShowsTheSameBackdropOnAnHdrOutput();
     void glassFollowsTheBrightnessOfTheOutput();
+    void aDecoratedHdrWindowKeepsItsColorsWhenItCloses();
+    void aHighlightIsAsBrightInEachPlaceOfAChain_data();
     void aHighlightIsAsBrightInEachPlaceOfAChain();
 };
 
@@ -562,15 +564,91 @@ void Phase12SurfaceDecorationsTest::glassFollowsTheBrightnessOfTheOutput()
         rig.renderer.renderFrame(rig.comp, ms += 16, /*forceRenderAll=*/true);
         return rig.renderer.stats().staticBlurCacheRebuilds - before;
     };
+    const auto shown = [&] {
+        QImage image;
+        return rig.renderer.captureOutput(rig.comp, rig.outId, image) ? image.pixelColor(200, 180) : QColor();
+    };
     QCOMPARE(rebuildsOfFrame(), std::uint64_t{1});
+    const QColor dim = shown();
     QCOMPARE(rebuildsOfFrame(), std::uint64_t{0});
     QVERIFY(rig.comp.setOutputSdrBrightness(rig.outId, 400.0f));
     QCOMPARE(rebuildsOfFrame(), std::uint64_t{1});
+    const QColor bright = shown();
+    QVERIFY2(bright.red() > dim.red() + 5 && bright.green() > dim.green() + 5,
+             qPrintable(QStringLiteral("%1, then %2").arg(dim.name(), bright.name())));
+    // The glass looks the same as on an output that had this brightness from the start.
+    rig.comp.markStaticBackdropDirty();
+    rebuildsOfFrame();
+    QCOMPARE(shown(), bright);
     QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void Phase12SurfaceDecorationsTest::aDecoratedHdrWindowKeepsItsColorsWhenItCloses()
+{
+    TestRig rig;
+    QVERIFY(rig.init(640, 480, /*enableValidation=*/true));
+    QVERIFY(rig.comp.setOutputHdr(rig.outId, true));
+    const QString pack = QStringLiteral("border-gradient");
+    QVERIFY(rig.waitForPackBaked(pack));
+    PhosphorSurfaceShaders::DecorationProfile profile;
+    profile.chain = QStringList{pack};
+    PhosphorSurfaceShaders::DecorationProfileTree tree;
+    tree.setOverride(QStringLiteral("window"), profile);
+    rig.surfaceCtrl.setDecorationTree(tree);
+    ShmClient client;
+    QVERIFY(client.connectTo(rig.comp));
+    ShmClient::Window win;
+    const auto cleanup = qScopeGuard([&] {
+        client.destroyWindow(win);
+        client.disconnect();
+    });
+    QVERIFY(client.createWindow(rig.comp, win, 240, 200, 0xFFB08860u));
+    const ViewId view = rig.comp.views().ids().front();
+    rig.comp.setViewGeometry(view, RectI{80, 80, 240, 200});
+    rig.comp.setViewServerDecorations(view, false);
+    for (const SurfaceId id : rig.comp.surfaces().ids()) {
+        rig.comp.surfaces().hot(id)->committed.hasColorDescription = true;
+        rig.comp.surfaces().hot(id)->committed.colorDescription =
+            makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+    }
+    std::uint64_t nowNs = 1'000'000'000ULL;
+    rig.comp.setClockOverrideNs(nowNs);
+    EffectsConfig effects = rig.comp.effectsConfig();
+    effects.animationsEnabled = true;
+    effects.windowAnimMs = 200;
+    rig.comp.setEffectsConfig(effects);
+    std::uint32_t ms = 0;
+    const auto shown = [&] {
+        QImage image;
+        return rig.renderer.renderFrame(rig.comp, ms += 16, /*forceRenderAll=*/true) >= 1u
+                && rig.renderer.captureOutput(rig.comp, rig.outId, image)
+            ? image.pixelColor(200, 180)
+            : QColor();
+    };
+    shown();
+    const QColor rest = shown();
+    const GhostId ghost = rig.comp.spawnCloseGhostIfEligible(view);
+    QVERIFY(ghost.isValid());
+    QVERIFY(rig.renderer.externalTextureHasWideColors(rig.comp.ghosts().hot(ghost)->snapshotTextureId));
+    rig.comp.scene().setEnabled(rig.comp.views().hot(view)->viewRootNode, false);
+    const QColor now = shown();
+    QVERIFY2(std::abs(now.red() - rest.red()) <= 2 && std::abs(now.green() - rest.green()) <= 2
+                 && std::abs(now.blue() - rest.blue()) <= 2,
+             qPrintable(QStringLiteral("closing %1, at rest %2").arg(now.name(), rest.name())));
+    QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
+}
+
+void Phase12SurfaceDecorationsTest::aHighlightIsAsBrightInEachPlaceOfAChain_data()
+{
+    QTest::addColumn<QByteArray>("light");
+    QTest::newRow("white") << QByteArray("vec3(outputPeak())");
+    QTest::newRow("orange") << QByteArray("outputPeak() * vec3(1.0, 0.7, 0.3)");
+    QTest::newRow("more than the output can show") << QByteArray("outputPeak() * vec3(1.6, 0.8, 0.2)");
 }
 
 void Phase12SurfaceDecorationsTest::aHighlightIsAsBrightInEachPlaceOfAChain()
 {
+    QFETCH(const QByteArray, light);
     QTemporaryDir packs;
     QVERIFY(packs.isValid());
     QVERIFY(QDir(packs.path()).mkpath(QStringLiteral("light")));
@@ -581,14 +659,14 @@ void Phase12SurfaceDecorationsTest::aHighlightIsAsBrightInEachPlaceOfAChain()
     QVERIFY(write(QStringLiteral("metadata.json"),
                   R"({"id": "light", "name": "Light", "fragmentShader": "effect.frag", "usesHighlights": true})"));
     QVERIFY(write(QStringLiteral("effect.frag"),
-                  "vec4 pSurface(vec2 uv) { return vec4(vec3(outputPeak()), surfaceTexel(uv).a); }\n"));
+                  "vec4 pSurface(vec2 uv) { return vec4(" + light + ", surfaceTexel(uv).a); }\n"));
     TestRig rig;
     QVERIFY(rig.init(640, 480, /*enableValidation=*/true));
     rig.surfaceCtrl.addPackSearchPath(packs.path());
     QVERIFY(rig.comp.setOutputHdr(rig.outId, true));
-    const QString light = QStringLiteral("light");
+    const QString pack = QStringLiteral("light");
     const QString tint = QStringLiteral("opacity-tint");
-    QVERIFY(rig.waitForPackBaked(light));
+    QVERIFY(rig.waitForPackBaked(pack));
     QVERIFY(rig.waitForPackBaked(tint));
     ShmClient client;
     QVERIFY(client.connectTo(rig.comp));
@@ -612,13 +690,18 @@ void Phase12SurfaceDecorationsTest::aHighlightIsAsBrightInEachPlaceOfAChain()
         for (int frame = 0; frame < 2; ++frame) {
             rig.renderer.renderFrame(rig.comp, ms += 16, /*forceRenderAll=*/true);
         }
-        return rig.renderer.captureOutput(rig.comp, rig.outId, image) ? image.pixelColor(200, 180).green() : -1;
+        return rig.renderer.captureOutput(rig.comp, rig.outId, image) ? image.pixelColor(200, 180) : QColor();
     };
-    const int white = shown({tint});
-    const int last = shown({light});
-    QVERIFY2(last > white + 20, qPrintable(QStringLiteral("white %1, light %2").arg(white).arg(last)));
-    const int first = shown({light, tint, tint});
-    QVERIFY2(std::abs(first - last) <= 1, qPrintable(QStringLiteral("first %1, last %2").arg(first).arg(last)));
+    const QColor white = shown({tint});
+    const QColor last = shown({pack});
+    QVERIFY2(last.red() > white.red() + 20,
+             qPrintable(QStringLiteral("white %1, light %2").arg(white.name(), last.name())));
+    for (const QStringList& chain : {QStringList{pack, tint}, QStringList{pack, tint, tint}}) {
+        const QColor first = shown(chain);
+        QVERIFY2(std::abs(first.red() - last.red()) <= 2 && std::abs(first.green() - last.green()) <= 2
+                     && std::abs(first.blue() - last.blue()) <= 2,
+                 qPrintable(QStringLiteral("first %1, last %2").arg(first.name(), last.name())));
+    }
     QCOMPARE(rig.gpu.validationErrorCount(), std::uint64_t{0});
 }
 

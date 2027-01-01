@@ -6196,7 +6196,8 @@ void Compositor::appendOverviewWindowEdge(const OutputHot& oh, double scale, Vie
 
 namespace {
 
-/// A picture of the desktop goes back into the scene of the same output, so it has the colors of that scene.
+/// A picture of the desktop goes back into the scene of the same output, so it has the colors of that scene. Shadows
+/// and translucent windows must blend in them too, or they change when a transition starts and ends.
 [[nodiscard]] PassColors scenePassColors(const OutputHot& output) noexcept
 {
     return output.hdrEnabled ? PassColors::Scene : PassColors::Srgb;
@@ -7004,6 +7005,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
     OffscreenPassPlan stripPass(arena.resource());
     stripPass.output = outputId;
     stripPass.colors = scenePassColors(*oh);
+    stripPass.hasCoverageAlpha = true;
     stripPass.targetId = stripTargetId;
     stripPass.pixelWidth = oh->pixelWidth;
     stripPass.pixelHeight = oh->pixelHeight;

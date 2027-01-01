@@ -12,13 +12,17 @@
 #include <core/Compositor.h>
 #include <gpu/GpuDevice.h>
 #include <gpu/Renderer.h>
+#include <gpu/SurfaceDecorationController.h>
 #include <ipc/OutputsIpcTarget.h>
 
 #include <PhosphorIpc/IpcRouter.h>
+#include <PhosphorSurface/DecorationProfile.h>
+#include <PhosphorSurface/DecorationProfileTree.h>
 
 #include <QFile>
 #include <QGuiApplication>
 #include <QImage>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -1634,6 +1638,30 @@ void Phase13bHdrColorYuvTest::multiPlaneYuvDmabufRendering()
         QVERIFY(renderer.captureOutput(comp, outId, inStrip));
         QVERIFY2(inStrip.pixel(32, 32) == gPx, qPrintable(QColor(inStrip.pixel(32, 32)).name()));
         comp.setOutputStripScrollState(outId, StripScrollState{});
+    }
+
+    // A shader pack reads the window as an RGB picture.
+    {
+        const QString pack = QStringLiteral("border-rgb");
+        SurfaceDecorationController decorations;
+        decorations.attach(comp, renderer);
+        const auto detach = qScopeGuard([&] {
+            decorations.detach();
+        });
+        decorations.addPackSearchPath(QStringLiteral(PHOSPHOR_SURFACE_PACKS_DIR));
+        QVERIFY(decorations.requestBakePack(pack) != 0);
+        QVERIFY(renderer.shaderBaker().waitForIdle());
+        PhosphorSurfaceShaders::DecorationProfile profile;
+        profile.chain = QStringList{pack};
+        PhosphorSurfaceShaders::DecorationProfileTree tree;
+        tree.setOverride(QStringLiteral("window"), profile);
+        decorations.setDecorationTree(tree);
+        comp.setViewServerDecorations(comp.views().ids().front(), false);
+        renderer.renderFrame(comp, 40, /*forceRenderAll=*/true);
+        QCOMPARE_GT(decorations.augmentedChainCount(), std::uint64_t{0});
+        QImage decorated;
+        QVERIFY(renderer.captureOutput(comp, outId, decorated));
+        QVERIFY2(decorated.pixel(32, 32) == gPx, qPrintable(QColor(decorated.pixel(32, 32)).name()));
     }
 
     // Also test 10-bit P010 BT.709 limited-range pure red (R=1, G=0, B=0) when R16/RG16 dmabuf import is supported.

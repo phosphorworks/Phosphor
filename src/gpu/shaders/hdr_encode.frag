@@ -88,8 +88,8 @@ void main()
         // Tone-map HDR linear scene (BT.2020) to SDR sRGB (for 8-bit capture readback).
         mat3 primMat = mat3(primariesCol0.xyz, primariesCol1.xyz, primariesCol2.xyz);
         vec3 srgbLin = sanitizeNonNeg(primMat * lin);
-        // Colors up to the white of SDR content stay as they are. A highlight keeps its hue, and it gets closer to
-        // white the brighter it is, so its detail stays visible.
+        // Colors up to the white of SDR content stay as they are. A brighter gray becomes white. A highlight with a
+        // color keeps its hue, and it gets closer to white the brighter it is.
         float brightest = max(srgbLin.r, max(srgbLin.g, srgbLin.b));
         if (brightest > 1.0) {
             float excess = brightest - 1.0;
