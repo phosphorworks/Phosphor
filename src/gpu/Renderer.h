@@ -658,6 +658,7 @@ private:
         TargetColors colors;
         OutputId colorOutput; ///< The output that the colors are for
         std::optional<ColorImageDescription> description; ///< Of the pixels. Nothing stands for sRGB.
+        bool hasCoverageAlpha = false; ///< See OffscreenPassPlan
 
         [[nodiscard]] const ColorImageDescription* source() const noexcept
         {

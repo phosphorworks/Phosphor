@@ -26,6 +26,7 @@ enum class QuadFormatFlags : std::uint8_t {
     SwizzleRB = 1u << 1, ///< Swap R and B channels (ARGB2101010 / XRGB2101010)
     YInvert = 1u << 2, ///< Flip buffer V coordinate (ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT)
     ZeroAlpha = 1u << 3, ///< Force alpha = 0.0 (strip backdrop base before column composite)
+    CoverageAlpha = 1u << 4, ///< The colors are opaque, and alpha is a mask that stays as it is (see OffscreenPassPlan)
 };
 
 [[nodiscard]] constexpr QuadFormatFlags operator|(QuadFormatFlags a, QuadFormatFlags b) noexcept

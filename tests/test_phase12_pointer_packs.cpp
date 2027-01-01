@@ -623,15 +623,14 @@ int countMagentaPixelsInRect(const QImage& img, const QRect& rect)
     return count;
 }
 
-/// Writes the packs "flat" and "flat-multipass" to @p dir. Each draws the opaque color @p color around the pointer.
-bool writeFlatPacks(const QString& dir, const QColor& color)
+/// Writes the packs "flat" and "flat-multipass" to @p dir. Each draws the GLSL color @p color around the pointer.
+bool writeFlatPacks(const QString& dir, const QString& color, const QByteArray& functions = {})
 {
     const auto write = [](const QString& path, const QByteArray& content) {
         QFile file(path);
         return file.open(QIODevice::WriteOnly) && file.write(content) == content.size();
     };
-    const QByteArray value =
-        QStringLiteral("vec4(%1, %2, %3, 1.0)").arg(color.redF()).arg(color.greenF()).arg(color.blueF()).toUtf8();
+    const QByteArray value = color.toUtf8();
     const QByteArray start = "#version 450\n#include <pointer_uniforms.glsl>\n";
     if (!QFile::link(QString::fromUtf8(PHOSPHOR_POINTER_PACKS_DIR) + QStringLiteral("/shared"),
                      dir + QStringLiteral("/shared"))) {
@@ -642,12 +641,13 @@ bool writeFlatPacks(const QString& dir, const QColor& color)
         const QString pack = dir + QLatin1Char('/') + QString::fromUtf8(id);
         const QByteArray buffers = multipass ? R"("multipass": true, "bufferShaders": ["buffer.frag"],)" : "";
         const QByteArray metadata = R"({"id": ")" + id + R"(", "name": "Flat", "description": "One color.",
-            "author": "Test", "version": "1.0", "category": "Test", "fragmentShader": "effect.frag", )"
+            "author": "Test", "version": "1.0", "category": "Test", "fragmentShader": "effect.frag",
+            "needsCursor": true, )"
             + buffers
             + R"("layer": "above", "reach": 60, "trailSeconds": 5.0, "trailWindowSeconds": 0.5, "parameters": []})";
         const QByteArray effect = multipass
             ? "#include <pointer_multipass.glsl>\nvec4 pPointer(vec2 uv) { return texture(iChannel0, uv); }\n"
-            : "vec4 pPointer(vec2 uv) { return " + value + "; }\n";
+            : functions + "vec4 pPointer(vec2 uv) { return " + value + "; }\n";
         if (!QDir().mkpath(pack) || !write(pack + QStringLiteral("/metadata.json"), metadata)
             || !write(pack + QStringLiteral("/effect.frag"), effect)
             || (multipass
@@ -715,7 +715,10 @@ private Q_SLOTS:
         QFETCH(const bool, hdr);
         QFETCH(const QColor, color);
         QTemporaryDir packs;
-        QVERIFY(packs.isValid() && writeFlatPacks(packs.path(), color));
+        QVERIFY(packs.isValid()
+                && writeFlatPacks(
+                    packs.path(),
+                    QStringLiteral("vec4(%1, %2, %3, 1.0)").arg(color.redF()).arg(color.greenF()).arg(color.blueF())));
         PointerTestEnv env;
         if (!env.init(640, 480, 1.0, false, packs.path())) {
             QSKIP("Vulkan/QRhi unavailable in test environment");
@@ -741,6 +744,60 @@ private Q_SLOTS:
         env.compositor.injectPointerMotionAbsolute(100, 280.0, 200.0);
         env.compositor.injectPointerMotionAbsolute(116, 320.0, 200.0);
         const QColor drawn = shown(132);
+        QVERIFY(env.controller.augmentedDrawCount() >= 1ULL);
+        QVERIFY2(std::abs(drawn.red() - wanted.red()) <= 2 && std::abs(drawn.green() - wanted.green()) <= 2
+                     && std::abs(drawn.blue() - wanted.blue()) <= 2,
+                 qPrintable(QStringLiteral("drawn %1, wanted %2").arg(drawn.name(), wanted.name())));
+    }
+
+    void aPackKeepsTheColorsOfAnHdrCursor_data()
+    {
+        QTest::addColumn<bool>("hdr");
+        QTest::newRow("SDR") << false;
+        QTest::newRow("HDR") << true;
+    }
+
+    void aPackKeepsTheColorsOfAnHdrCursor()
+    {
+        QFETCH(const bool, hdr);
+        QTemporaryDir packs;
+        QVERIFY(
+            packs.isValid()
+            && writeFlatPacks(packs.path(), QStringLiteral("cursorColor()"),
+                              QByteArrayLiteral("vec4 cursorColor() {\n"
+                                                "    vec4 c = phosphorNoteContent(texture(uCursorSprite, vec2(0.5)));\n"
+                                                "    return premulAccumulated(c.rgb, c.a);\n"
+                                                "}\n")));
+        PointerTestEnv env;
+        if (!env.init(640, 480, 1.0, false, packs.path())) {
+            QSKIP("Vulkan/QRhi unavailable in test environment");
+        }
+        QVERIFY(env.compositor.setOutputHdr(env.outputId, hdr));
+        const std::uint64_t program = env.controller.requestBakePack(QStringLiteral("flat"));
+        QVERIFY(program != 0 && waitForAllReady(env.renderer.shaderBaker()));
+        QVERIFY(isPackBakedReady(env.renderer.shaderBaker(), program));
+        TestShmSurface client;
+        QVERIFY(client.create(env.compositor.display().socketName(), env.compositor, 640, 480, 0xFF000000u,
+                              /*asToplevel=*/true));
+        env.compositor.injectPointerMotionAbsolute(80, 280.0, 200.0);
+        client.pump(env.compositor, 8);
+        // An orange that is brighter than the white of SDR.
+        QVERIFY(client.setPointerCursor(env.compositor, 20, 20, 0xFFB08860u));
+        SurfaceHot* const cursor = env.compositor.surfaces().hot(env.compositor.softwareCursor().surface);
+        QVERIFY(cursor != nullptr);
+        cursor->committed.hasColorDescription = true;
+        cursor->committed.colorDescription = makeHdrPqImageDescription(1000.0f, 400.0f, 0.005f, 203.0f);
+        const auto shown = [&](std::uint32_t time, int x, int y) {
+            QImage image;
+            renderDrivenFrame(env, time, /*forceRenderAll=*/true);
+            return env.renderer.captureOutput(env.compositor, env.outputId, image) ? image.pixelColor(x, y) : QColor();
+        };
+        const QColor wanted = shown(90, 290, 210);
+        QVERIFY(wanted != QColor(0, 0, 0));
+        env.controller.setPointerChain(makeSinglePackProfile(QStringLiteral("flat")));
+        env.compositor.injectPointerMotionAbsolute(100, 280.0, 200.0);
+        env.compositor.injectPointerMotionAbsolute(116, 320.0, 200.0);
+        const QColor drawn = shown(132, 300, 180);
         QVERIFY(env.controller.augmentedDrawCount() >= 1ULL);
         QVERIFY2(std::abs(drawn.red() - wanted.red()) <= 2 && std::abs(drawn.green() - wanted.green()) <= 2
                      && std::abs(drawn.blue() - wanted.blue()) <= 2,
