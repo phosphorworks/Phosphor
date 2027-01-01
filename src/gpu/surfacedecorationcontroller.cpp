@@ -79,7 +79,8 @@ void ensurePhosphorDecorationSurfacesRegistered()
                                                const OutputFramePlan& plan) noexcept
 {
     if (const OutputHot* const oh = compositor.outputs().hot(outputId); oh && !oh->logicalGeometry.isEmpty()) {
-        return oh->logicalGeometry;
+        // A window that moves to the right is where it would be on an output farther to the left.
+        return oh->logicalGeometry.translated(-plan.windowShiftX, -plan.windowShiftY);
     }
     const double effScale = (std::isfinite(plan.scale) && plan.scale > 0.01) ? plan.scale : 1.0;
     return RectI{0, 0, std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(plan.pixelWidth / effScale))),
@@ -312,7 +313,9 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
         return;
     }
     const NodeHot* const nh = compositor.scene().hot(nodeId);
-    if (!nh || !hasNodeFlag(nh->flags, NodeFlags::Enabled) || isPopupContainerNode(compositor, nodeId)) {
+    // The window itself is off while its desktop is hidden.
+    const bool isShown = nh && (nodeId == vh.viewRootNode || hasNodeFlag(nh->flags, NodeFlags::Enabled));
+    if (!isShown || isPopupContainerNode(compositor, nodeId)) {
         return;
     }
     const float accumOpacity = parentOpacity * std::clamp(opacityOfNode.value_or(nh->opacity), 0.0f, 1.0f);
@@ -536,11 +539,18 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
     return RectI::fromEdges(framePx.x - side, framePx.y - above, framePx.right64() + side, framePx.bottom64() + above);
 }
 
+/// True while the animation of a workspace switch runs. The overview is not one.
+[[nodiscard]] bool isSwitching(const Compositor& compositor) noexcept
+{
+    return compositor.isWorkspaceStreamActive() && !compositor.isWorkspaceOverviewShown();
+}
+
 /// True if a surface that appendViewSubtreeCaptureDraws() draws has colors that sRGB cannot hold.
-[[nodiscard]] bool hasWideContent(const Compositor& compositor, NodeId nodeId)
+[[nodiscard]] bool hasWideContent(const Compositor& compositor, NodeId nodeId, NodeId viewRoot)
 {
     const NodeHot* const nh = compositor.scene().hot(nodeId);
-    if (!nh || !hasNodeFlag(nh->flags, NodeFlags::Enabled) || isPopupContainerNode(compositor, nodeId)) {
+    const bool isShown = nh && (nodeId == viewRoot || hasNodeFlag(nh->flags, NodeFlags::Enabled));
+    if (!isShown || isPopupContainerNode(compositor, nodeId)) {
         return false;
     }
     if (nh->kind == NodeKind::Surface) {
@@ -555,7 +565,7 @@ void appendViewSubtreeCaptureDraws(const Compositor& compositor, const ViewHot& 
         if (!cnh) {
             break;
         }
-        if (hasWideContent(compositor, child)) {
+        if (hasWideContent(compositor, child, viewRoot)) {
             return true;
         }
         child = cnh->nextSibling;
@@ -2285,8 +2295,10 @@ void SurfaceDecorationController::preFrameSync(std::uint32_t /*timestampMs*/)
         const ResolvedChain& chain = *chainPtr;
         const SurfaceHot* const sh = vh->surface.isValid() ? m_compositor->surfaces().hot(vh->surface) : nullptr;
         const bool surfaceVisible = (!sh || sh->committed.visible);
-        const bool isOccludedOrHidden = m_policy.pauseWhenOccluded
-            && (vh->minimized || vh->shaded || !m_compositor->isViewVisibleOnActiveWorkspace(vid) || !surfaceVisible);
+        // A switch shows the windows of more than one workspace.
+        const bool isOffScreen =
+            !isSwitching(*m_compositor) && (!m_compositor->isViewVisibleOnActiveWorkspace(vid) || !surfaceVisible);
+        const bool isOccludedOrHidden = m_policy.pauseWhenOccluded && (vh->minimized || vh->shaded || isOffScreen);
         const bool unfocusedPaused = m_policy.animateFocusedOnly && m_compositor->activeView() != vid;
         const bool pauseNow = reducedMotionPaused || idlePaused || isOccludedOrHidden || unfocusedPaused;
         if (pauseNow) {
@@ -2324,7 +2336,8 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
     // The damage also goes to the ring: each buffer that had a decoration away from its window needs the repaint.
     // Returns true when the plan needs more draws for it.
     const auto repaintAfterMotion = [&] {
-        if (outputPlan.isOffscreenCapture || m_outputsWithMovedChain.erase(outputPlan.output) == 0) {
+        if (outputPlan.isOffscreenCapture || outputPlan.isDesktopPicture
+            || m_outputsWithMovedChain.erase(outputPlan.output) == 0) {
             return false;
         }
         m_compositor->damageGlobalRect(surfaceOutputLogicalBounds(compositor, outputPlan.output, outputPlan));
@@ -2404,6 +2417,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
     std::pmr::vector<ViewId> tier0Views(frameMemory);
     const RectI outLogical = surfaceOutputLogicalBounds(compositor, outputPlan.output, outputPlan);
     const double effScale = (std::isfinite(outputPlan.scale) && outputPlan.scale > 0.01) ? outputPlan.scale : 1.0;
+    const bool isAtRest = outputPlan.isDesktopPicture || outputPlan.hasWindowsAtRest;
 
     for (std::size_t i = 0; i < outputPlan.draws.size(); ++i) {
         const QuadDrawItem& item = outputPlan.draws[i];
@@ -2422,8 +2436,11 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             continue;
         }
         // The cache owns the chain. The pointer holds for this call: nothing below resolves this view again.
-        const PackDraw packDraw = m_renderer->packDrawsView(compositor, outputPlan.output, vid);
-        const ChainMotion motion = chainMotion(packDraw, compositor, vid);
+        const PackDraw packDraw = outputPlan.isDesktopPicture
+            ? PackDraw::None
+            : m_renderer->packDrawsView(compositor, outputPlan.output, vid);
+        const ChainMotion motion =
+            packDraw == PackDraw::None && isAtRest ? ChainMotion::None : chainMotion(packDraw, compositor, vid);
         const ResolvedChain* chainPtr = cachedViewChain(compositor, vid);
         const ContentStretch stretch =
             packDraw == PackDraw::Morph ? packMorphStretch(compositor, vid) : ContentStretch{};
@@ -2519,7 +2536,9 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
 
     if (groups.empty()) {
         for (const ViewId vid : tier0Views) {
-            releaseChainCacheForViewOutput(vid, outputPlan.output, /*deferDestroy=*/true);
+            if (!outputPlan.isDesktopPicture) {
+                releaseChainCacheForViewOutput(vid, outputPlan.output, /*deferDestroy=*/true);
+            }
             m_lastViewLiftTier[vid] = ShaderLiftTier::ZeroCopy;
             ++m_tier0ViewCount;
         }
@@ -2547,7 +2566,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 break;
             }
             if (const Transform3DState* const tr3d = compositor.activeTransform3DForView(grp.viewId);
-                tr3d && !tr3d->isIdentity()) {
+                !isAtRest && tr3d && !tr3d->isIdentity()) {
                 const RectI projLogical = tr3d->projectedBounds(vh->geometry, grp.canvasLogical);
                 const RectI clampedProj = logicalToOutputPixels(projLogical, outLogical, outputPlan.pixelWidth,
                                                                 outputPlan.pixelHeight, effScale,
@@ -2573,12 +2592,6 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         }
     }
 
-    for (const ViewId vid : tier0Views) {
-        releaseChainCacheForViewOutput(vid, outputPlan.output, /*deferDestroy=*/true);
-        m_lastViewLiftTier[vid] = ShaderLiftTier::ZeroCopy;
-        ++m_tier0ViewCount;
-    }
-
     // Build lookup for draw index -> group index so we can replace each view's draws in exact Z-order.
     std::pmr::vector<std::int32_t> drawToGroup(outputPlan.draws.size(), -1, frameMemory);
     for (std::size_t g = 0; g < groups.size(); ++g) {
@@ -2588,6 +2601,21 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
     }
 
     const OutputHot* const outputHot = compositor.outputs().hot(outputPlan.output);
+    // A small picture of a desktop shows the blurred backdrop of the output in a smaller size.
+    const double backdropScale = outputPlan.isDesktopPicture && outputHot ? outputHot->fractionalScale : effScale;
+    // A window can be in several pictures of one frame, and in another size. The cache is for the size of the output.
+    const bool canCache = std::abs(backdropScale - effScale) < 1e-6;
+    const auto releaseCache = [&](ViewId view) {
+        // A picture of this frame can still read it.
+        if (!outputPlan.isDesktopPicture) {
+            releaseChainCacheForViewOutput(view, outputPlan.output, /*deferDestroy=*/true);
+        }
+    };
+    for (const ViewId vid : tier0Views) {
+        releaseCache(vid);
+        m_lastViewLiftTier[vid] = ShaderLiftTier::ZeroCopy;
+        ++m_tier0ViewCount;
+    }
     const bool isHdr = outputHot && outputHot->hdrEnabled;
     // What a chain holds when it keeps the colors of an HDR window. An sRGB window needs no more than sRGB.
     const std::optional<ColorImageDescription> wideColors =
@@ -2724,7 +2752,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         std::int32_t frameNum = 0;
         if (grp.chain->anyAnimated) {
             const SurfaceHot* const sh = vh->surface.isValid() ? compositor.surfaces().hot(vh->surface) : nullptr;
-            const bool surfaceVisible = (!sh || sh->committed.visible);
+            const bool surfaceVisible = !sh || sh->committed.visible || isSwitching(compositor);
             const bool reducedMotionPaused = m_policy.reducedMotion || compositor.isReducedMotion();
             const bool unfocusedPaused = m_policy.animateFocusedOnly && compositor.activeView() != grp.viewId;
             const bool pauseView = reducedMotionPaused || idlePaused || unfocusedPaused
@@ -2743,7 +2771,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
             cur = nh->parent;
         }
 
-        const Transform3DState* const tr3d = compositor.activeTransform3DForView(grp.viewId);
+        const Transform3DState* const tr3d = isAtRest ? nullptr : compositor.activeTransform3DForView(grp.viewId);
         const bool hasActive3D = (tr3d != nullptr && !tr3d->isIdentity());
         const bool isMoved = grp.motion != ChainMotion::None;
         const bool isForPack = grp.motion == ChainMotion::Pack;
@@ -2842,7 +2870,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                         outputPlan.hasStaticBlur = true;
                         outputPlan.staticBlurCacheRevision = liveStaticBackdropRev;
                         const auto blurRadiusPx = static_cast<std::uint16_t>(
-                            std::clamp<long>(std::lround(stage.requestedBlurRadiusLogical * effScale), 2l, 64l));
+                            std::clamp<long>(std::lround(stage.requestedBlurRadiusLogical * backdropScale), 2l, 64l));
                         outputPlan.maxStaticBlurRadiusPx = std::max(outputPlan.maxStaticBlurRadiusPx, blurRadiusPx);
                         ++m_tier1SharedBackdropViewCount;
                     }
@@ -2859,7 +2887,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                     outputPlan.customShaderDraws.push_back(cd);
                     rebuiltDraws.push_back(finalQuad);
 
-                    releaseChainCacheForViewOutput(grp.viewId, outputPlan.output, /*deferDestroy=*/true);
+                    releaseCache(grp.viewId);
                     m_lastViewLiftTier[grp.viewId] = ShaderLiftTier::MainPass;
                     ++m_tier1MainPassViewCount;
                     ++m_augmentedChainCount;
@@ -2997,7 +3025,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 rebuiltDraws.push_back(borderQuad);
             }
 
-            releaseChainCacheForViewOutput(grp.viewId, outputPlan.output, /*deferDestroy=*/true);
+            releaseCache(grp.viewId);
             m_lastViewLiftTier[grp.viewId] = ShaderLiftTier::MainPass;
             ++m_tier1MainPassViewCount;
             ++m_augmentedChainCount;
@@ -3050,11 +3078,12 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
         }
 
         // A window that moves without a pack, or that a morph stretches, has another picture in each frame.
-        const int leadingStatic = isBuiltInMotion || !grp.stretch.isNone() ? 0 : grp.chain->leadingStaticCount;
+        const int leadingStatic =
+            isBuiltInMotion || !grp.stretch.isNone() || !canCache ? 0 : grp.chain->leadingStaticCount;
         ChainCacheKey cacheKey = buildChainCacheKey(compositor, grp.viewId, *grp.chain, grp.canvasPx, grp.framePx,
                                                     outLogical, effScale, liveStaticBackdropRev);
         const bool isWideView = isHdr
-            && (hasWideContent(compositor, vh->viewRootNode)
+            && (hasWideContent(compositor, vh->viewRootNode, vh->viewRootNode)
                 || (isBuiltInMotion && std::ranges::any_of(grp.drawIndices, [&](std::size_t rawIdx) {
                         return isWideDraw(outputPlan.draws[rawIdx], outputPlan.customShaderDraws);
                     })));
@@ -3267,7 +3296,7 @@ void SurfaceDecorationController::augmentFramePlan(const Compositor& compositor,
                 outputPlan.staticBlurCacheRevision = liveStaticBackdropRev;
                 if (maxSharedBlurRadiusLogical > 0.0) {
                     const auto blurRadiusPx = static_cast<std::uint16_t>(
-                        std::clamp<long>(std::lround(maxSharedBlurRadiusLogical * effScale), 2l, 64l));
+                        std::clamp<long>(std::lround(maxSharedBlurRadiusLogical * backdropScale), 2l, 64l));
                     outputPlan.maxStaticBlurRadiusPx = std::max(outputPlan.maxStaticBlurRadiusPx, blurRadiusPx);
                 }
             }
@@ -3604,7 +3633,7 @@ bool SurfaceDecorationController::captureDecoratedComposite(Compositor& composit
     // colors.
     std::vector<OutputId> wideOutputs;
     if (!isForReadback
-        && (hasWideContent(compositor, vh->viewRootNode)
+        && (hasWideContent(compositor, vh->viewRootNode, vh->viewRootNode)
             || std::ranges::any_of(chain.stages,
                                    [](const ResolvedStage& stage) {
                                        return stage.effect.usesHighlights;

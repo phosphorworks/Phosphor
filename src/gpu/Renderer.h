@@ -1136,6 +1136,20 @@ private:
     std::vector<MeshReport> m_meshReports; ///< From the last run of the pass stages, for planOutput()
     std::uint64_t m_nextPassStageId = 1;
     void runRegisteredPassStages(const Compositor& compositor, FramePlan& framePlan, OutputFramePlan& outputPlan);
+    /// True while the output shows a workspace switch, an overview, the desktop peek or a strip that scrolls.
+    [[nodiscard]] static bool isDesktopMoving(const Compositor& compositor, OutputId output) noexcept;
+    static void buildMovingDesktopPlan(const Compositor& compositor, OutputId output, FrameArena& arena,
+                                       FramePlan& framePlan);
+    /// Runs the pass stages for the last output of @p framePlan, which buildMovingDesktopPlan() made with the offscreen
+    /// passes from @p firstOffscreen on.
+    void runMovingDesktopStages(const Compositor& compositor, FrameArena& arena, FramePlan& framePlan,
+                                std::size_t firstOffscreen, bool paintCursors);
+    /// Adds the decoration to the windows in the offscreen pass @p passIndex, the picture of a desktop.
+    void decorateDesktopPicture(const Compositor& compositor, FrameArena& arena, FramePlan& framePlan,
+                                std::size_t passIndex, OutputFramePlan& outputPlan);
+    void decorateWindows(const Compositor& compositor, FramePlan& framePlan, OutputFramePlan& outputPlan);
+    /// Plans the blurred backdrop of the output again when @p outputPlan needs it and the cache does not fit.
+    void requestStaticBlurCache(const Compositor& compositor, FrameArena& arena, OutputFramePlan& outputPlan);
     /// Builds the plan of one output for the buffer @p bufferKey, with the pass stages.
     void planOutput(Compositor& compositor, OutputId output, FramePlan& framePlan, OutputFramePlan& outputPlan,
                     std::uint64_t bufferKey);

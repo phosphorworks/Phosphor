@@ -1916,6 +1916,121 @@ void Renderer::runRegisteredPassStages(const Compositor& compositor, FramePlan& 
     }
 }
 
+bool Renderer::isDesktopMoving(const Compositor& compositor, OutputId output) noexcept
+{
+    return compositor.isWorkspaceStreamActiveForOutput(output) || compositor.isDesktopPeekActive()
+        || compositor.activeStripScrollForOutput(output) != nullptr;
+}
+
+void Renderer::buildMovingDesktopPlan(const Compositor& compositor, OutputId output, FrameArena& arena,
+                                      FramePlan& framePlan)
+{
+    if (compositor.isWorkspaceStreamActiveForOutput(output)) {
+        compositor.buildWorkspaceStreamPlan(output, arena, framePlan);
+    } else if (compositor.isDesktopPeekActive()) {
+        compositor.buildDesktopPeekPlan(output, arena, framePlan);
+    } else {
+        compositor.buildStripScrollPlan(output, arena, framePlan);
+    }
+}
+
+void Renderer::decorateWindows(const Compositor& compositor, FramePlan& framePlan, OutputFramePlan& outputPlan)
+{
+    if (m_surfaceAugmentCb) {
+        m_surfaceAugmentCb(m_surfaceAugmentUserData, compositor, framePlan, outputPlan);
+    }
+    const std::vector<RegisteredPassStage> stages = m_passStages;
+    for (const RegisteredPassStage& stage : stages) {
+        if (stage.callback && stage.kind == PassStageKind::SurfaceDecoration) {
+            stage.callback(stage.userData, compositor, framePlan, outputPlan);
+        }
+    }
+}
+
+void Renderer::decorateDesktopPicture(const Compositor& compositor, FrameArena& arena, FramePlan& framePlan,
+                                      std::size_t passIndex, OutputFramePlan& outputPlan)
+{
+    OutputFramePlan picture(arena.resource());
+    {
+        OffscreenPassPlan& pass = framePlan.offscreenPasses[passIndex];
+        picture.output = pass.output;
+        picture.pixelWidth = pass.pixelWidth;
+        picture.pixelHeight = pass.pixelHeight;
+        picture.scale = pass.scale;
+        picture.hdrEnabled = outputPlan.hdrEnabled;
+        picture.sdrBrightnessNits = outputPlan.sdrBrightnessNits;
+        picture.colorDescription = outputPlan.colorDescription;
+        picture.backgroundColor = pass.clearColor;
+        picture.isOffscreenCapture = outputPlan.isOffscreenCapture;
+        picture.isDesktopPicture = true;
+        picture.windowShiftX = pass.windowShiftX;
+        picture.windowShiftY = pass.windowShiftY;
+        picture.renderDamagePx.add(RectI{0, 0, pass.pixelWidth, pass.pixelHeight});
+        picture.draws = std::move(pass.draws);
+        picture.customShaderDraws = std::move(pass.customShaderDraws);
+        picture.wobblyMeshes = std::move(pass.wobblyMeshes);
+    }
+    decorateWindows(compositor, framePlan, picture);
+    // The stage adds passes, so the pass can be in another place of the memory now.
+    OffscreenPassPlan& pass = framePlan.offscreenPasses[passIndex];
+    pass.draws = std::move(picture.draws);
+    pass.customShaderDraws = std::move(picture.customShaderDraws);
+    pass.wobblyMeshes = std::move(picture.wobblyMeshes);
+    if (picture.hasStaticBlur) {
+        outputPlan.hasStaticBlur = true;
+        outputPlan.staticBlurCacheRevision = picture.staticBlurCacheRevision;
+        outputPlan.maxStaticBlurRadiusPx = std::max(outputPlan.maxStaticBlurRadiusPx, picture.maxStaticBlurRadiusPx);
+    }
+}
+
+void Renderer::runMovingDesktopStages(const Compositor& compositor, FrameArena& arena, FramePlan& framePlan,
+                                      std::size_t firstOffscreen, bool paintCursors)
+{
+    OutputFramePlan& outputPlan = framePlan.outputPasses.back();
+    const std::size_t builtPasses = framePlan.offscreenPasses.size();
+    for (std::size_t p = firstOffscreen; p < builtPasses; ++p) {
+        if (framePlan.offscreenPasses[p].isDesktopPicture) {
+            decorateDesktopPicture(compositor, arena, framePlan, p, outputPlan);
+        }
+    }
+    if (outputPlan.hasWindowsAtRest) {
+        decorateWindows(compositor, framePlan, outputPlan);
+    }
+    if (m_planAugmentCb) {
+        m_planAugmentCb(m_planAugmentUserData, compositor, outputPlan);
+    }
+    const std::vector<RegisteredPassStage> stages = m_passStages;
+    for (const RegisteredPassStage& stage : stages) {
+        if (stage.callback && stage.kind != PassStageKind::SurfaceDecoration
+            && (paintCursors || stage.kind != PassStageKind::Pointer)) {
+            stage.callback(stage.userData, compositor, framePlan, outputPlan);
+        }
+    }
+    if (paintCursors && m_pointerAugmentCb) {
+        m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outputPlan);
+    }
+    // The picture of a moving desktop is never the buffer of one window.
+    outputPlan.directScanoutEligible = false;
+    outputPlan.directScanout.status = DirectScanoutStatus::Ineligible;
+    outputPlan.overlayPlane.eligible = false;
+    requestStaticBlurCache(compositor, arena, outputPlan);
+}
+
+void Renderer::requestStaticBlurCache(const Compositor& compositor, FrameArena& arena, OutputFramePlan& outputPlan)
+{
+    if (!outputPlan.hasStaticBlur) {
+        return;
+    }
+    const auto cache = m_staticBlurCaches.find(outputPlan.output);
+    const QRhiTexture::Format format = outputPlan.hdrEnabled ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8;
+    if (cache == m_staticBlurCaches.end()
+        || !cache->second.fits(QSize(outputPlan.pixelWidth, outputPlan.pixelHeight), format,
+                               outputPlan.staticBlurCacheRevision, outputPlan.maxStaticBlurRadiusPx)) {
+        compositor.buildStaticBackdropDraws(outputPlan.output, arena, outputPlan.staticBackdropDraws);
+        outputPlan.rebuildStaticBlurCache = true;
+    }
+}
+
 void Renderer::planOutput(Compositor& compositor, OutputId output, FramePlan& framePlan, OutputFramePlan& outputPlan,
                           std::uint64_t bufferKey)
 {
@@ -6254,45 +6369,18 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
 
             const std::size_t prevOutCount = plan.outputPasses.size();
             const std::size_t offscreenCountBefore = plan.offscreenPasses.size();
-            if (compositor.isWorkspaceStreamActiveForOutput(outId) || compositor.isDesktopPeekActive()
-                || compositor.activeStripScrollForOutput(outId) != nullptr) {
+            if (isDesktopMoving(compositor, outId)) {
                 compositor.clearStagedOverlayPlane(outId);
                 m_lastPresentedUsedOverlay.erase(outId);
                 if (m_lastOverlayRectPx.erase(outId) > 0) {
                     compositor.invalidateOutputBuffers(outId);
                 }
-                if (compositor.isWorkspaceStreamActiveForOutput(outId)) {
-                    compositor.buildWorkspaceStreamPlan(outId, compositor.frameArena(), plan);
-                } else if (compositor.isDesktopPeekActive()) {
-                    compositor.buildDesktopPeekPlan(outId, compositor.frameArena(), plan);
-                } else {
-                    compositor.buildStripScrollPlan(outId, compositor.frameArena(), plan);
-                }
+                buildMovingDesktopPlan(compositor, outId, compositor.frameArena(), plan);
                 if (plan.outputPasses.size() == prevOutCount) {
                     return;
                 }
-                if (m_planAugmentCb || m_pointerAugmentCb || !m_passStages.empty()) {
-                    OutputFramePlan& outPlan = plan.outputPasses.back();
-                    const std::size_t streamOffscreenBefore = plan.offscreenPasses.size();
-                    if (m_planAugmentCb) {
-                        m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
-                    }
-                    const std::vector<RegisteredPassStage> stages = m_passStages;
-                    for (const RegisteredPassStage& stage : stages) {
-                        if (!stage.callback || stage.kind == PassStageKind::SurfaceDecoration) {
-                            continue;
-                        }
-                        stage.callback(stage.userData, compositor, plan, outPlan);
-                    }
-                    if (m_pointerAugmentCb) {
-                        m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
-                    }
-                    if (!outPlan.customShaderDraws.empty() || plan.offscreenPasses.size() > streamOffscreenBefore) {
-                        outPlan.directScanoutEligible = false;
-                        outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
-                        outPlan.overlayPlane.eligible = false;
-                    }
-                }
+                runMovingDesktopStages(compositor, compositor.frameArena(), plan, offscreenCountBefore,
+                                       /*paintCursors=*/true);
             } else {
                 plan.outputPasses.emplace_back(compositor.frameArena().resource());
                 OutputFramePlan& outPlan = plan.outputPasses.back();
@@ -6371,18 +6459,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                         }
                     }
                 }
-                if (outPlan.hasStaticBlur) {
-                    const auto cit = m_staticBlurCaches.find(outId);
-                    const QRhiTexture::Format wantFmt = outPlan.hdrEnabled ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8;
-                    const bool stale = cit == m_staticBlurCaches.end()
-                        || !cit->second.fits(outSize, wantFmt, outPlan.staticBlurCacheRevision,
-                                             outPlan.maxStaticBlurRadiusPx);
-                    if (stale) {
-                        compositor.buildStaticBackdropDraws(outId, compositor.frameArena(),
-                                                            outPlan.staticBackdropDraws);
-                        outPlan.rebuildStaticBlurCache = true;
-                    }
-                }
+                requestStaticBlurCache(compositor, compositor.frameArena(), outPlan);
                 if (overlayStagedForPass) {
                     m_lastPresentedUsedOverlay.insert(outId);
                 } else {
@@ -6448,40 +6525,13 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
         }
 
         const std::size_t prevOutCount = plan.outputPasses.size();
-        if (compositor.isWorkspaceStreamActiveForOutput(outId) || compositor.isDesktopPeekActive()
-            || compositor.activeStripScrollForOutput(outId) != nullptr) {
-            if (compositor.isWorkspaceStreamActiveForOutput(outId)) {
-                compositor.buildWorkspaceStreamPlan(outId, compositor.frameArena(), plan);
-            } else if (compositor.isDesktopPeekActive()) {
-                compositor.buildDesktopPeekPlan(outId, compositor.frameArena(), plan);
-            } else {
-                compositor.buildStripScrollPlan(outId, compositor.frameArena(), plan);
-            }
+        const std::size_t firstOffscreen = plan.offscreenPasses.size();
+        if (isDesktopMoving(compositor, outId)) {
+            buildMovingDesktopPlan(compositor, outId, compositor.frameArena(), plan);
             if (plan.outputPasses.size() == prevOutCount) {
                 return;
             }
-            if (m_planAugmentCb || m_pointerAugmentCb || !m_passStages.empty()) {
-                OutputFramePlan& outPlan = plan.outputPasses.back();
-                const std::size_t streamOffscreenBefore = plan.offscreenPasses.size();
-                if (m_planAugmentCb) {
-                    m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
-                }
-                const std::vector<RegisteredPassStage> stages = m_passStages;
-                for (const RegisteredPassStage& stage : stages) {
-                    if (!stage.callback || stage.kind == PassStageKind::SurfaceDecoration) {
-                        continue;
-                    }
-                    stage.callback(stage.userData, compositor, plan, outPlan);
-                }
-                if (m_pointerAugmentCb) {
-                    m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
-                }
-                if (!outPlan.customShaderDraws.empty() || plan.offscreenPasses.size() > streamOffscreenBefore) {
-                    outPlan.directScanoutEligible = false;
-                    outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
-                    outPlan.overlayPlane.eligible = false;
-                }
-            }
+            runMovingDesktopStages(compositor, compositor.frameArena(), plan, firstOffscreen, /*paintCursors=*/true);
         } else {
             plan.outputPasses.emplace_back(compositor.frameArena().resource());
             OutputFramePlan& outPlan = plan.outputPasses.back();
@@ -6501,17 +6551,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
                 plan.outputPasses.pop_back();
                 return;
             }
-            if (outPlan.hasStaticBlur) {
-                const auto cit = m_staticBlurCaches.find(outId);
-                const QRhiTexture::Format wantFmt = outPlan.hdrEnabled ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8;
-                const bool stale = cit == m_staticBlurCaches.end()
-                    || !cit->second.fits(outSize, wantFmt, outPlan.staticBlurCacheRevision,
-                                         outPlan.maxStaticBlurRadiusPx);
-                if (stale) {
-                    compositor.buildStaticBackdropDraws(outId, compositor.frameArena(), outPlan.staticBackdropDraws);
-                    outPlan.rebuildStaticBlurCache = true;
-                }
-            }
+            requestStaticBlurCache(compositor, compositor.frameArena(), outPlan);
         }
         m_acquiredTargetsScratch.push_back(AcquiredTarget{scPtr.get(), slot, nullptr, nullptr});
     };
@@ -6567,8 +6607,7 @@ std::uint32_t Renderer::renderFrame(Compositor& compositor, std::uint32_t timest
     // output gives the reports first.
     if (isCircle && !gpuBusy) {
         for (const OutputId outId : order) {
-            if (compositor.isWorkspaceStreamActiveForOutput(outId) || compositor.isDesktopPeekActive()
-                || compositor.activeStripScrollForOutput(outId) != nullptr) {
+            if (isDesktopMoving(compositor, outId)) {
                 continue;
             }
             FramePlan trial(compositor.frameArena().resource());
@@ -7397,40 +7436,11 @@ PooledRenderTarget* Renderer::renderOutputOffscreenToTarget(Compositor& composit
     QRhi* const rhi = m_device->rhi();
     FrameArena captureArena;
     FramePlan capturePlan(captureArena.resource());
-    if (compositor.isWorkspaceStreamActiveForOutput(outputId) || compositor.isDesktopPeekActive()
-        || compositor.activeStripScrollForOutput(outputId) != nullptr) {
-        if (compositor.isWorkspaceStreamActiveForOutput(outputId)) {
-            compositor.buildWorkspaceStreamPlan(outputId, captureArena, capturePlan);
-        } else if (compositor.isDesktopPeekActive()) {
-            compositor.buildDesktopPeekPlan(outputId, captureArena, capturePlan);
-        } else {
-            compositor.buildStripScrollPlan(outputId, captureArena, capturePlan);
-        }
-        if (!capturePlan.outputPasses.empty()
-            && (m_planAugmentCb || (paintCursors && m_pointerAugmentCb) || !m_passStages.empty())) {
-            OutputFramePlan& outPlan = capturePlan.outputPasses.back();
-            outPlan.isOffscreenCapture = true;
-            if (m_planAugmentCb) {
-                m_planAugmentCb(m_planAugmentUserData, compositor, outPlan);
-            }
-            const std::vector<RegisteredPassStage> stages = m_passStages;
-            for (const RegisteredPassStage& stage : stages) {
-                if (!stage.callback || stage.kind == PassStageKind::SurfaceDecoration) {
-                    continue;
-                }
-                if (!paintCursors && stage.kind == PassStageKind::Pointer) {
-                    continue;
-                }
-                stage.callback(stage.userData, compositor, capturePlan, outPlan);
-            }
-            if (paintCursors && m_pointerAugmentCb) {
-                m_pointerAugmentCb(m_pointerAugmentUserData, compositor, outPlan);
-            }
-            if (!outPlan.customShaderDraws.empty() || !capturePlan.offscreenPasses.empty()) {
-                outPlan.directScanoutEligible = false;
-                outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
-                outPlan.overlayPlane.eligible = false;
-            }
+    if (isDesktopMoving(compositor, outputId)) {
+        buildMovingDesktopPlan(compositor, outputId, captureArena, capturePlan);
+        if (!capturePlan.outputPasses.empty()) {
+            capturePlan.outputPasses.back().isOffscreenCapture = true;
+            runMovingDesktopStages(compositor, captureArena, capturePlan, 0, paintCursors);
         }
     }
     if (capturePlan.outputPasses.empty()) {
@@ -7466,17 +7476,7 @@ PooledRenderTarget* Renderer::renderOutputOffscreenToTarget(Compositor& composit
             outPlan.directScanout.status = DirectScanoutStatus::Ineligible;
             outPlan.overlayPlane.eligible = false;
         }
-        if (outPlan.hasStaticBlur) {
-            const auto cit = m_staticBlurCaches.find(outputId);
-            const QSize outSize(width, height);
-            const QRhiTexture::Format wantFmt = outPlan.hdrEnabled ? QRhiTexture::RGBA16F : QRhiTexture::RGBA8;
-            const bool stale = cit == m_staticBlurCaches.end()
-                || !cit->second.fits(outSize, wantFmt, outPlan.staticBlurCacheRevision, outPlan.maxStaticBlurRadiusPx);
-            if (stale) {
-                compositor.buildStaticBackdropDraws(outputId, captureArena, outPlan.staticBackdropDraws);
-                outPlan.rebuildStaticBlurCache = true;
-            }
-        }
+        requestStaticBlurCache(compositor, captureArena, outPlan);
     }
 
     bool capNeedsDepth = false;
