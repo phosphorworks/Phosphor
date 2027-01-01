@@ -8259,7 +8259,13 @@ bool Compositor::canKeepFocus(ViewId viewId) const
 bool Compositor::isModalView(ViewId viewId) const
 {
     const ViewHot* const vh = m_views.hot(viewId);
-    const XdgToplevelHot* const tl = vh ? m_xdgToplevels.hot(vh->toplevel) : nullptr;
+    if (!vh) {
+        return false;
+    }
+    if (vh->isXwayland) {
+        return m_views.cold(viewId)->xwaylandIsModal;
+    }
+    const XdgToplevelHot* const tl = m_xdgToplevels.hot(vh->toplevel);
     return tl && tl->isModal;
 }
 
@@ -13135,6 +13141,16 @@ void Compositor::setXwaylandViewSecondary(ViewId viewId, bool secondary, ViewId 
         vh->isSecondaryXwayland = secondary;
         m_views.cold(viewId)->xwaylandParent = parent;
         restackViews();
+        answerBlockedWindows();
+    }
+}
+
+void Compositor::setXwaylandViewModal(ViewId viewId, bool modal)
+{
+    if (const ViewHot* const vh = m_views.hot(viewId); vh && vh->isXwayland) {
+        ViewCold* const vc = m_views.cold(viewId);
+        vc->xwaylandIsModal = modal;
+        answerBlockedWindows();
     }
 }
 
@@ -17057,7 +17073,7 @@ void Compositor::setXwaylandViewMapped(ViewId viewId, bool mapped)
         m_foreignToplevel.onViewClosed(viewId);
         m_extImageCopyCapture.onViewClosed(viewId);
         if (m_input.activeView() == viewId) {
-            focusTopmostMappedView();
+            focusTopmostMappedView(focusHeirOf(viewId));
         }
         if (m_placementObserver.onViewUnmapped) {
             const ViewId outer = std::exchange(m_unmappingXwaylandView, viewId);
