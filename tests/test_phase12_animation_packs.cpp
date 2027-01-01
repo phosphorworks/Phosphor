@@ -17,6 +17,8 @@
 
 #include <QGuiApplication>
 #include <QImage>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QtPlugin>
@@ -3328,6 +3330,97 @@ private Q_SLOTS:
         const QByteArray difference = exactDifference(after, before, 6);
         QVERIFY2(difference.isEmpty(), difference.constData());
         QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// The user picks a pack, and the next animation shows it. Nothing else asks for the pack before.
+    void theFirstAnimationHasItsPack_data()
+    {
+        QTest::addColumn<bool>("isFromRule");
+        QTest::newRow("profile tree") << false;
+        QTest::newRow("window rule") << true;
+    }
+
+    void theFirstAnimationHasItsPack()
+    {
+        QFETCH(const bool, isFromRule);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {}));
+        Compositor& comp = scene.comp;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+        });
+        QVERIFY(win.createAndMap(scene.client, comp, 72, 44, 0xFF102040u));
+        const ViewId view = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(view, RectI{20, 40, 72, 44}, false, true, true));
+        (void)scene.picture();
+        enableAnimations(comp, 1000, 1000);
+        if (isFromRule) {
+            AnimationPackController::ViewRuleOverrides rule;
+            rule.eventOverrides[PhosphorAnimation::ProfilePaths::WindowMovement].effectId = QStringLiteral("stretch");
+            scene.controller.setRulePacks({QStringLiteral("stretch")});
+            scene.controller.setViewRuleOverrides(view, rule);
+        } else {
+            assignMorphPack(scene.motion, QStringLiteral("stretch"));
+            scene.controller.syncCompositorFlags();
+        }
+        QVERIFY(scene.renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)));
+        const std::size_t baked = scene.renderer.shaderBaker().programCount();
+        QVERIFY(comp.setViewGeometry(view, RectI{100, 40, 72, 44}, false));
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        (void)scene.picture();
+        QVERIFY(scene.controller.augmentedDrawCount() > drawsBefore);
+        // The animation did not have to ask for its pack.
+        QCOMPARE(scene.renderer.shaderBaker().programCount(), baked);
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    /// The registry finds a pack after the profile tree or a window rule named it.
+    void aPackThatArrivesLaterIsBaked_data()
+    {
+        QTest::addColumn<bool>("isFromRule");
+        QTest::newRow("profile tree") << false;
+        QTest::newRow("window rule") << true;
+    }
+
+    void aPackThatArrivesLaterIsBaked()
+    {
+        QFETCH(const bool, isFromRule);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(false, {}));
+        const QString packId = QStringLiteral("late-stretch");
+        if (isFromRule) {
+            scene.controller.setRulePacks({packId});
+        } else {
+            assignMorphPack(scene.motion, packId);
+            scene.controller.syncCompositorFlags();
+        }
+        const std::size_t before = scene.renderer.shaderBaker().programCount();
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QDir source(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR "/stretch"));
+        const QDir target(dir.filePath(packId));
+        QVERIFY(target.mkpath(QStringLiteral(".")));
+        for (const QString& name : source.entryList(QDir::Files)) {
+            QVERIFY(QFile::copy(source.filePath(name), target.filePath(name)));
+        }
+        QFile metadata(target.filePath(QStringLiteral("metadata.json")));
+        QVERIFY(metadata.setPermissions(QFile::ReadOwner | QFile::WriteOwner) && metadata.open(QIODevice::ReadOnly));
+        QJsonObject json = QJsonDocument::fromJson(metadata.readAll()).object();
+        metadata.close();
+        json.insert(QLatin1String("id"), packId);
+        QVERIFY(metadata.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QVERIFY(metadata.write(QJsonDocument(json).toJson()) > 0);
+        metadata.close();
+        scene.controller.addPackSearchPath(dir.path(), PhosphorFsLoader::LiveReload::Off);
+        QVERIFY(scene.controller.registry().hasEffect(packId));
+        QCOMPARE(scene.renderer.shaderBaker().programCount(), before + 1);
     }
 
     void aCanceledTabSwitchLeavesNothingBehind_data()

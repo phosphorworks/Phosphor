@@ -1518,6 +1518,94 @@ private Q_SLOTS:
         client.pump(comp);
     }
 
+    /// The packs of the settings and of the rules are baked before a window needs them.
+    void testChosenPacksAreBakedAhead()
+    {
+        struct Session
+        {
+            Compositor comp;
+            GpuDevice gpu;
+            Renderer renderer;
+            std::unique_ptr<PlacementController> placement;
+
+            ~Session()
+            {
+                if (placement) {
+                    placement->stop();
+                    placement.reset();
+                    renderer.detachCompositor(comp);
+                    renderer.shutdown();
+                }
+                gpu.shutdown();
+                comp.shutdown();
+            }
+
+            bool start()
+            {
+                OutputSpec spec{};
+                spec.name = "HEADLESS-1";
+                spec.width = 640;
+                spec.height = 480;
+                if (!comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}))
+                    || !gpu.initVulkan(/*enableValidation=*/false) || !renderer.init(&gpu)) {
+                    return false;
+                }
+                renderer.attachCompositor(comp);
+                PlacementControllerOptions opts;
+                opts.enableInProcessOverlays = false;
+                opts.enableEffectsRuntime = true;
+                opts.discoverSystemEffectPacks = false;
+                opts.gpuDevice = &gpu;
+                opts.renderer = &renderer;
+                opts.extraAnimationPackPaths = {QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR)};
+                placement = std::make_unique<PlacementController>(&comp, opts);
+                return placement->start();
+            }
+
+            std::size_t programCount()
+            {
+                return renderer.shaderBaker().programCount();
+            }
+        };
+
+        std::size_t countAtStart = 0;
+        {
+            Session session;
+            QVERIFY(session.start());
+            countAtStart = session.programCount();
+            auto* const settings = session.placement->runtime()->settings();
+            PhosphorAnimationShaders::ShaderProfileTree tree = settings->shaderProfileTree();
+            PhosphorAnimationShaders::ShaderProfile profile;
+            profile.effectId = QStringLiteral("popin");
+            tree.setOverride(PhosphorAnimation::ProfilePaths::WindowOpen, profile);
+            settings->setShaderProfileTree(tree);
+            QCoreApplication::processEvents();
+            QCOMPARE(session.programCount(), countAtStart + 1);
+            QVERIFY(settings->save());
+
+            // No window matches the rules. A rule that is off bakes nothing.
+            const auto shaderRule = [](const QString& packId) {
+                return makeAppRule(
+                    packId, 100, QStringLiteral("not.here"),
+                    {PhosphorRules::RuleAction{QString(PhosphorEngineRules::ActionType::OverrideAnimationShader),
+                                               QJsonObject{{PhosphorEngineRules::ActionParam::Event,
+                                                            PhosphorAnimation::ProfilePaths::WindowOpen},
+                                                           {PhosphorEngineRules::ActionParam::EffectId, packId}}}});
+            };
+            PhosphorRules::Rule off = shaderRule(QStringLiteral("slidefade"));
+            off.enabled = false;
+            QVERIFY(session.placement->runtime()->ruleService()->setAllRules(
+                serializeRules({shaderRule(QStringLiteral("stretch")), off})));
+            QCoreApplication::processEvents();
+            QCOMPARE(session.placement->loadedRuleCount(), 2);
+            QCOMPARE(session.programCount(), countAtStart + 2);
+        }
+        // The next start reads both from the files.
+        Session session;
+        QVERIFY(session.start());
+        QCOMPARE(session.programCount(), countAtStart + 2);
+    }
+
     void testDecorationChainAndExcludeDecorationsRules()
     {
         OutputSpec spec{};
