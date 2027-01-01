@@ -364,6 +364,93 @@ void advanceSim(Compositor& comp, std::uint64_t& simNs, std::uint64_t deltaMs)
     (void)comp.advanceEffects(simNs);
 }
 
+/// A desktop with the bundled animation packs on one output that can show HDR.
+struct PackScene
+{
+    static constexpr std::int32_t kWidth = 240;
+    static constexpr std::int32_t kHeight = 160;
+
+    ScopedTestEnv env;
+    Compositor comp;
+    GpuDevice gpu;
+    Renderer renderer;
+    MotionRuntime motion;
+    AnimationPackController controller;
+    ShmClient client;
+    OutputId out;
+    std::uint64_t simNs = 1'000'000'000ULL;
+    std::uint32_t frameMs = 0;
+    bool attached = false;
+
+    ~PackScene()
+    {
+        client.disconnect();
+        if (attached) {
+            controller.detach();
+            motion.detachCompositor(comp);
+            renderer.detachCompositor(comp);
+            renderer.shutdown();
+        }
+        comp.shutdown();
+        gpu.shutdown();
+    }
+
+    /// The GPU must be ready. @p packs are ready to draw afterwards.
+    bool init(bool hdr, const QStringList& packs)
+    {
+        OutputSpec spec = makeOutputSpec(kWidth, kHeight);
+        spec.hdrCapable = true;
+        if (!comp.init(std::make_unique<HeadlessBackend>(std::vector<OutputSpec>{spec}), "phosphor-p12-pack-scene")
+            || !renderer.init(&gpu)) {
+            return false;
+        }
+        out = comp.outputs().ids().front();
+        comp.setDecorationMode(DecorationMode::ClientSide);
+        comp.setClockOverrideNs(simNs);
+        renderer.attachCompositor(comp);
+        renderer.onOutputAdded(out, kWidth, kHeight);
+        motion.attachCompositor(comp);
+        controller.addPackSearchPath(QStringLiteral(PHOSPHOR_ANIMATION_PACKS_DIR), PhosphorFsLoader::LiveReload::Off);
+        controller.attach(comp, renderer, motion);
+        attached = true;
+        for (const QString& pack : packs) {
+            if (controller.requestBakePack(pack) == 0) {
+                return false;
+            }
+        }
+        return renderer.shaderBaker().waitForIdle(std::chrono::milliseconds(20000)) && comp.setOutputHdr(out, hdr)
+            && client.connectTo(comp);
+    }
+
+    /// The pixel at @p x, @p y in the values that the output gets, after a frame.
+    QColor shown(int x, int y)
+    {
+        QImage image;
+        if (renderer.renderFrame(comp, ++frameMs, true) != 1 || !renderer.captureOutput(comp, out, image)) {
+            return {};
+        }
+        return image.pixelColor(x, y);
+    }
+};
+
+[[nodiscard]] bool isSameColor(const QColor& a, const QColor& b, int tolerance)
+{
+    return a.isValid() && b.isValid() && std::abs(a.red() - b.red()) <= tolerance
+        && std::abs(a.green() - b.green()) <= tolerance && std::abs(a.blue() - b.blue()) <= tolerance;
+}
+
+[[nodiscard]] QByteArray describe(const QColor& now, const QColor& rest)
+{
+    return QStringLiteral("drawn by the pack %1 %2 %3, at rest %4 %5 %6")
+        .arg(now.red())
+        .arg(now.green())
+        .arg(now.blue())
+        .arg(rest.red())
+        .arg(rest.green())
+        .arg(rest.blue())
+        .toUtf8();
+}
+
 } // namespace
 
 class Phase12AnimationPacksTest : public QObject
@@ -1832,6 +1919,104 @@ private Q_SLOTS:
         QVERIFY(renderer.captureOutput(comp, outId, restoredImg));
         QVERIFY(restoredImg.pixelColor(120, 80).blue() > 170);
         QCOMPARE(gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aPackKeepsTheColorsOfAWindow_data()
+    {
+        QTest::addColumn<bool>("hdr");
+        QTest::addColumn<quint32>("argb");
+        for (const bool hdr : {false, true}) {
+            const char* const output = hdr ? "HDR" : "SDR";
+            QTest::addRow("red on %s", output) << hdr << 0xFFFF0000u;
+            QTest::addRow("orange on %s", output) << hdr << 0xFFE08020u;
+            QTest::addRow("gray on %s", output) << hdr << 0xFF808080u;
+            QTest::addRow("white on %s", output) << hdr << 0xFFFFFFFFu;
+        }
+    }
+
+    void aPackKeepsTheColorsOfAWindow()
+    {
+        QFETCH(const bool, hdr);
+        QFETCH(const quint32, argb);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(hdr, {QStringLiteral("fade")}));
+        Compositor& comp = scene.comp;
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+        });
+        QVERIFY(win.createAndMap(scene.client, comp, 120, 80, argb));
+        const ViewId view = comp.views().ids().front();
+        QVERIFY(comp.setViewGeometry(view, RectI{60, 40, 120, 80}, false, true, true));
+        comp.focusView(ViewId{});
+        const QColor rest = scene.shown(120, 80);
+
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        cfg.windowAnimMs = 200;
+        comp.setEffectsConfig(cfg);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::WindowFocus, QStringLiteral("fade"));
+        scene.controller.syncCompositorFlags();
+        comp.focusView(view);
+        // At the end of the fade the window is opaque, and the pack still draws it.
+        advanceSim(comp, scene.simNs, 199);
+        QVERIFY(comp.activeTransform2DForView(view) != nullptr);
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QColor now = scene.shown(120, 80);
+        QCOMPARE_GT(scene.controller.augmentedDrawCount(), drawsBefore);
+        QVERIFY2(isSameColor(now, rest, 2), describe(now, rest).constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
+    void aStripPackKeepsTheColorsOfTheDesktop_data()
+    {
+        QTest::addColumn<QString>("pack");
+        QTest::addColumn<bool>("hdr");
+        for (const QString& pack :
+             {QStringLiteral("strip-motion-blur"), QStringLiteral("strip-chromatic"), QStringLiteral("strip-jelly"),
+              QStringLiteral("strip-carousel"), QStringLiteral("phosphor-gate")}) {
+            QTest::addRow("%s on SDR", qPrintable(pack)) << pack << false;
+            QTest::addRow("%s on HDR", qPrintable(pack)) << pack << true;
+        }
+    }
+
+    void aStripPackKeepsTheColorsOfTheDesktop()
+    {
+        QFETCH(const QString, pack);
+        QFETCH(const bool, hdr);
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(hdr, {pack}));
+        Compositor& comp = scene.comp;
+        comp.setBackgroundColor({224.0f / 255.0f, 128.0f / 255.0f, 32.0f / 255.0f, 1.0f});
+        ShmWindow win;
+        const auto cleanup = qScopeGuard([&] {
+            win.destroy();
+        });
+        QVERIFY(win.createAndMap(scene.client, comp, 120, 80, 0xFF808080u));
+        QVERIFY(comp.setViewGeometry(comp.views().ids().front(), RectI{60, 60, 120, 80}, false, true, true));
+        const QColor rest = scene.shown(4, 4);
+
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        comp.setEffectsConfig(cfg);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingView, pack);
+        scene.motion.tickOutputClock(scene.out, scene.simNs, 60.0);
+        QVERIFY(scene.motion.applyStripBatchDelta(scene.out, 120.0, /*verticalAxis=*/false,
+                                                  RectI{0, 40, PackScene::kWidth, PackScene::kHeight - 40}));
+        scene.simNs += 32'000'000ULL;
+        comp.setClockOverrideNs(scene.simNs);
+        QVERIFY(scene.motion.advanceStripAnimations(comp, scene.simNs));
+        const std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        const QColor now = scene.shown(4, 4);
+        QCOMPARE_GT(scene.controller.augmentedDrawCount(), drawsBefore);
+        QVERIFY2(isSameColor(now, rest, 2), describe(now, rest).constData());
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
     }
 
     void scrollingStripSamplerAnimatorAndTabSwitchPacks()

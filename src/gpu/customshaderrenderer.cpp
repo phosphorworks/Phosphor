@@ -678,7 +678,7 @@ bool CustomShaderRenderer::uploadAudioSpectrumIfDirty(QRhi* rhi, QRhiResourceUpd
 
 void CustomShaderRenderer::fillSinglePassUbo(const CustomShaderDrawData& data,
                                              std::span<const PointerTrailDrawData> pointerTrails, float itemOpacity,
-                                             bool effectiveHdr, bool backdropBound, bool userTex0Bound,
+                                             const PackOutputColor& outputColor, bool backdropBound, bool userTex0Bound,
                                              const std::array<float, 4>& dateVec, const std::array<QSize, 4>& texSizes,
                                              int audioBars, char* dstBytes) const
 {
@@ -781,6 +781,9 @@ void CustomShaderRenderer::fillSinglePassUbo(const CustomShaderDrawData& data,
         tail.uPointerRelease[2] = kNever;
         tail.uPointerState[1] = kNever;
         tail.uPointerState[2] = 1.0f;
+        tail.uOutputInfo[0] = outputColor.isLinear ? 1.0f : 0.0f;
+        tail.uOutputInfo[1] = outputColor.peak;
+        std::memcpy(tail.uOutputColorMatrix, outputColor.matrix.data(), sizeof(tail.uOutputColorMatrix));
         if (data.pointerTrailIndex >= 0 && static_cast<std::size_t>(data.pointerTrailIndex) < pointerTrails.size()) {
             const PointerTrailDrawData& pt = pointerTrails[static_cast<std::size_t>(data.pointerTrailIndex)];
             std::memcpy(tail.uPointerVelocity, pt.velocity.data(), sizeof(tail.uPointerVelocity));
@@ -832,7 +835,9 @@ void CustomShaderRenderer::fillSinglePassUbo(const CustomShaderDrawData& data,
     ext.setIMoveMesh(meshVec);
     ext.setIWindowOpacity(data.windowOpacity);
     ext.setIHasSurfaceLayer(data.hasSurfaceLayer);
-    ext.setIOutputLinearColor(data.outputLinearColor || effectiveHdr);
+    ext.setIOutputLinearColor(outputColor.isLinear);
+    ext.setIOutputPeak(outputColor.peak);
+    ext.setIOutputColorMatrix(outputColor.matrix);
     ext.write(dstBytes, static_cast<int>(sizeof(PhosphorShaders::BaseUniforms)));
 }
 
@@ -920,12 +925,12 @@ void CustomShaderRenderer::resolveSlotTextures(const QuadDrawItem& item, const C
 }
 
 bool CustomShaderRenderer::prepareFrameDraws(const OutputFramePlan& plan, QRhiCommandBuffer* cb, QRhiRenderTarget* rt,
-                                             QRhiRenderPassDescriptor* rpDesc, bool effectiveHdr,
+                                             QRhiRenderPassDescriptor* rpDesc, const PackOutputColor& outputColor,
                                              const CustomTextureLookup& texLookup, std::uint64_t frameSerial)
 {
     PHOSPHOR_ZONE_SCOPED_N("CustomShaderRenderer::prepareFrameDraws");
     return prepareDrawList(plan.draws, plan.customShaderDraws, plan.pointerTrailDraws, plan.output.raw, plan.scale,
-                           effectiveHdr, cb, rt, rpDesc, texLookup, frameSerial);
+                           outputColor, cb, rt, rpDesc, texLookup, frameSerial);
 }
 
 bool CustomShaderRenderer::prepareOffscreenDraws(const OffscreenPassPlan& plan, QRhiCommandBuffer* cb,
@@ -934,16 +939,16 @@ bool CustomShaderRenderer::prepareOffscreenDraws(const OffscreenPassPlan& plan, 
 {
     PHOSPHOR_ZONE_SCOPED_N("CustomShaderRenderer::prepareOffscreenDraws");
     return prepareDrawList(plan.draws, plan.customShaderDraws, {}, plan.targetId | (1u << 30u), plan.scale,
-                           /*effectiveHdr=*/false, cb, rt, rpDesc, texLookup, frameSerial);
+                           PackOutputColor{}, cb, rt, rpDesc, texLookup, frameSerial);
 }
 
 bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
                                            std::span<const CustomShaderDrawData> customDraws,
                                            std::span<const PointerTrailDrawData> pointerTrails,
-                                           std::uint32_t outputKeyRaw, double planScale, bool effectiveHdr,
-                                           QRhiCommandBuffer* cb, QRhiRenderTarget* rt,
-                                           QRhiRenderPassDescriptor* rpDesc, const CustomTextureLookup& texLookup,
-                                           std::uint64_t frameSerial)
+                                           std::uint32_t outputKeyRaw, double planScale,
+                                           const PackOutputColor& outputColor, QRhiCommandBuffer* cb,
+                                           QRhiRenderTarget* rt, QRhiRenderPassDescriptor* rpDesc,
+                                           const CustomTextureLookup& texLookup, std::uint64_t frameSerial)
 {
     m_preparedDraws.clear();
     m_drawIndexToPrepared.assign(draws.size(), -1);
@@ -1062,7 +1067,7 @@ bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
             char* const uboDst = m_uboStaging.data() + static_cast<std::size_t>(uboSlot) * m_uboStride;
             const bool backdropBound =
                 data.useSharedBlurredBackdrop ? (sharedBlurTex != nullptr) : (backdropTex != nullptr);
-            fillSinglePassUbo(data, pointerTrails, item.opacity, effectiveHdr, backdropBound, userTex[0] != nullptr,
+            fillSinglePassUbo(data, pointerTrails, item.opacity, outputColor, backdropBound, userTex[0] != nullptr,
                               dateVec, texSizes, audioBars, uboDst);
 
             PreparedCustomDraw prep;
@@ -1252,7 +1257,9 @@ bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
                 slot.extension->setIMoveMesh(meshVec);
                 slot.extension->setIWindowOpacity(data.windowOpacity);
                 slot.extension->setIHasSurfaceLayer(data.hasSurfaceLayer);
-                slot.extension->setIOutputLinearColor(data.outputLinearColor || effectiveHdr);
+                slot.extension->setIOutputLinearColor(outputColor.isLinear);
+                slot.extension->setIOutputPeak(outputColor.peak);
+                slot.extension->setIOutputColorMatrix(outputColor.matrix);
             }
 
             if (slot.pointerExtension) {
@@ -1284,6 +1291,7 @@ bool CustomShaderRenderer::prepareDrawList(std::span<const QuadDrawItem> draws,
                     slot.pointerExtension->setReachLogicalPx(static_cast<double>(pt.reachLogicalPx));
                 }
                 slot.pointerExtension->apply(fs);
+                slot.pointerExtension->setOutputColor(outputColor.isLinear, outputColor.peak, outputColor.matrix);
             }
 
             const QRectF passRect(item.dstPixels.x, item.dstPixels.y, item.dstPixels.width, item.dstPixels.height);
