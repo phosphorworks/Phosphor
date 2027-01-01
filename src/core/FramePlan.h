@@ -106,8 +106,8 @@ enum class CustomShaderFboExtent : std::uint8_t {
 
 /// UBO layout profile for custom shader draws.
 enum class CustomShaderUniformProfile : std::uint8_t {
-    Animation = 0, ///< BaseUniforms (672) + AnimationUniformExtension (720)
-    Surface = 1, ///< SurfaceUniforms (672) for packs/surface/* shaders
+    Animation = 0, ///< BaseUniforms (672) + AnimationUniformExtension (848)
+    Surface = 1, ///< SurfaceUniforms (736) for packs/surface/* shaders
     Pointer = 2, ///< BaseUniforms (672) + PointerUniformsTail (672) for packs/pointer/* shaders
 };
 
