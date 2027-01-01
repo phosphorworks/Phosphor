@@ -631,6 +631,7 @@ struct OverviewStripPlace
     bool overflows = false;
     /// The part of the output that has the strip (empty = all of the output).
     RectI area{};
+    std::uint32_t part = 0; ///< See StripId::part
 
     [[nodiscard]] bool operator==(const OverviewStripPlace&) const noexcept = default;
 };
@@ -3355,10 +3356,18 @@ public:
         return m_desktopPeek;
     }
 
-    /// Per-output scrolling strip visual state (scrolling.view).
+    /// Scrolling strip visual state (scrolling.view). @p state replaces the one of the same part of the output.
     void setOutputStripScrollState(OutputId outputId, const StripScrollState& state);
+    void clearStripScrollState(const StripId& strip);
+    /// Clears the state of each strip of the output.
     void clearOutputStripScrollState(OutputId outputId);
+    /// The first strip of the output that scrolls.
     [[nodiscard]] const StripScrollState* activeStripScrollForOutput(OutputId outputId) const noexcept;
+    [[nodiscard]] const StripScrollState* activeStripScroll(const StripId& strip) const noexcept;
+    [[nodiscard]] std::span<const StripScrollState> stripScrollStates() const noexcept
+    {
+        return m_stripScrollStates;
+    }
 
     /// Enable optional shader-backed appearance focus / held-move tracking when packs are assigned.
     void setFocusAnimationEnabled(bool enabled) noexcept

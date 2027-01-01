@@ -367,6 +367,12 @@ public:
 
     /// The engine screens of the parts of @p output, or none when the user did not split it.
     [[nodiscard]] QStringList partsOf(OutputId output) const;
+    /// The strip of a screen of the engine: a whole output or a part of it.
+    [[nodiscard]] static StripId stripOf(OutputId output, const QString& screenId);
+    /// Stops the strips of an output that gets other parts.
+    void forgetStrips(OutputId output);
+    /// The area of a part of an output. Empty for a whole output.
+    [[nodiscard]] RectI partArea(const QString& screenId) const;
     /// The name that the engines use for the screen of the window @p id, which is a part when its output is split.
     [[nodiscard]] QString engineScreenForView(ViewId id) const;
     /// The part of @p output that the user works in: the one of the active window, else the one below the pointer.

@@ -83,9 +83,9 @@ void MotionRuntime::attachCompositor(Compositor& compositor)
 
 void MotionRuntime::detachCompositor(Compositor& compositor)
 {
-    for (auto& [oid, entry] : m_stripEntries) {
+    for (auto& [strip, entry] : m_stripEntries) {
         if (entry.pushedToCompositor) {
-            compositor.clearOutputStripScrollState(oid);
+            compositor.clearStripScrollState(strip);
             entry.pushedToCompositor = false;
         }
     }
@@ -174,7 +174,9 @@ void MotionRuntime::removeOutputClock(OutputId outputId)
             track.output = OutputId{};
         }
     }
-    m_stripEntries.erase(outputId);
+    std::erase_if(m_stripEntries, [outputId](const auto& item) {
+        return item.first.output == outputId;
+    });
     m_outputClocks.erase(outputId);
 }
 
@@ -460,18 +462,18 @@ void MotionRuntime::destroyTrack(std::uint64_t trackId)
     m_tracks.erase(trackId);
 }
 
-bool MotionRuntime::applyStripBatchDelta(OutputId outputId, double deltaPx, bool verticalAxis,
-                                         const RectI& workAreaLogical)
+bool MotionRuntime::applyStripBatchDelta(const StripId& strip, double deltaPx, bool verticalAxis,
+                                         const RectI& workAreaLogical, const RectI& partLogical)
 {
-    if (!outputId.isValid() || !std::isfinite(deltaPx) || std::abs(deltaPx) < 1e-3) {
+    if (!strip.output.isValid() || !std::isfinite(deltaPx) || std::abs(deltaPx) < 1e-3) {
         return false;
     }
     const double clampedDelta = std::clamp(deltaPx, -kMaxStripDeltaPx, kMaxStripDeltaPx);
-    StripEntry& entry = m_stripEntries[outputId];
-    entry.output = outputId;
+    StripEntry& entry = m_stripEntries[strip];
     if (!workAreaLogical.isEmpty()) {
         entry.workAreaLogical = workAreaLogical;
     }
+    entry.partLogical = partLogical;
 
     // An axis mismatch cancels any in-flight leg or interactive pan cleanly rather than retargeting across axes.
     if ((entry.liveLeg || entry.interactivePan) && entry.verticalAxis != verticalAxis) {
@@ -489,7 +491,7 @@ bool MotionRuntime::applyStripBatchDelta(OutputId outputId, double deltaPx, bool
 
     const double prevCommitted = entry.committedView;
     entry.committedView += clampedDelta;
-    OutputClock& clock = syncOutputClockFromCompositor(outputId);
+    OutputClock& clock = syncOutputClockFromCompositor(strip.output);
 
     if (entry.liveLeg && entry.animatedView.isAnimating()) {
         // Compensate the committed step jump so velocity smoothing sees only spring motion.
@@ -506,10 +508,7 @@ bool MotionRuntime::applyStripBatchDelta(OutputId outputId, double deltaPx, bool
         entry.liveLeg = false;
         entry.fading = false;
         entry.sampler.reset();
-        if (m_compositor && entry.pushedToCompositor) {
-            m_compositor->clearOutputStripScrollState(outputId);
-            entry.pushedToCompositor = false;
-        }
+        hideStrip(strip, entry);
         return false;
     }
 
@@ -535,19 +534,19 @@ bool MotionRuntime::applyStripBatchDelta(OutputId outputId, double deltaPx, bool
     return entry.liveLeg;
 }
 
-void MotionRuntime::applyStripImmediateDelta(OutputId outputId, double deltaPx, bool verticalAxis,
-                                             const RectI& workAreaLogical)
+void MotionRuntime::applyStripImmediateDelta(const StripId& strip, double deltaPx, bool verticalAxis,
+                                             const RectI& workAreaLogical, const RectI& partLogical)
 {
-    if (!outputId.isValid() || !std::isfinite(deltaPx)) {
+    if (!strip.output.isValid() || !std::isfinite(deltaPx)) {
         return;
     }
     const double clampedDelta = std::clamp(deltaPx, -kMaxStripDeltaPx, kMaxStripDeltaPx);
-    StripEntry& entry = m_stripEntries[outputId];
-    entry.output = outputId;
+    StripEntry& entry = m_stripEntries[strip];
     entry.verticalAxis = verticalAxis;
     if (!workAreaLogical.isEmpty()) {
         entry.workAreaLogical = workAreaLogical;
     }
+    entry.partLogical = partLogical;
     entry.committedView += clampedDelta;
     if (entry.liveLeg || entry.fading || entry.interactivePan) {
         entry.animatedView.cancel();
@@ -559,16 +558,17 @@ void MotionRuntime::applyStripImmediateDelta(OutputId outputId, double deltaPx, 
     }
 }
 
-void MotionRuntime::beginStripInteractivePan(OutputId outputId, bool verticalAxis, const RectI& workAreaLogical)
+void MotionRuntime::beginStripInteractivePan(const StripId& strip, bool verticalAxis, const RectI& workAreaLogical,
+                                             const RectI& partLogical)
 {
-    if (!outputId.isValid()) {
+    if (!strip.output.isValid()) {
         return;
     }
-    StripEntry& entry = m_stripEntries[outputId];
-    entry.output = outputId;
+    StripEntry& entry = m_stripEntries[strip];
     if (!workAreaLogical.isEmpty()) {
         entry.workAreaLogical = workAreaLogical;
     }
+    entry.partLogical = partLogical;
     const bool enteringPan = !entry.interactivePan;
     if (entry.verticalAxis != verticalAxis) {
         entry.animatedView.cancel();
@@ -598,39 +598,28 @@ void MotionRuntime::beginStripInteractivePan(OutputId outputId, bool verticalAxi
     entry.interactivePan = true;
 }
 
-void MotionRuntime::updateStripInteractivePan(OutputId outputId, double panDeltaAlongAxisPx)
+void MotionRuntime::updateStripInteractivePan(const StripId& strip, double panDeltaAlongAxisPx)
 {
-    if (!outputId.isValid() || !std::isfinite(panDeltaAlongAxisPx) || std::abs(panDeltaAlongAxisPx) < 1e-6) {
+    if (!strip.output.isValid() || !std::isfinite(panDeltaAlongAxisPx) || std::abs(panDeltaAlongAxisPx) < 1e-6) {
         return;
     }
-    const auto it = m_stripEntries.find(outputId);
+    const auto it = m_stripEntries.find(strip);
     if (it == m_stripEntries.end() || !it->second.interactivePan) {
         return;
     }
     StripEntry& entry = it->second;
     entry.interactivePanOffset =
         std::clamp(entry.interactivePanOffset - panDeltaAlongAxisPx, -kMaxStripDeltaPx, kMaxStripDeltaPx);
-    OutputClock& clock = ensureOutputClock(outputId);
+    OutputClock& clock = ensureOutputClock(strip.output);
     if (m_compositor) {
-        StripScrollState ss;
-        ss.output = outputId;
-        ss.workAreaLogical = entry.workAreaLogical;
-        ss.offsetLogicalPx = entry.interactivePanOffset;
-        ss.velocityLogicalPxPerSec = 0.0;
-        ss.timeSeconds = static_cast<float>(static_cast<double>(entry.sampler.timeAccumMs) / 1000.0);
-        ss.legSeed = entry.legSeed;
-        ss.frameCounter = entry.frameCounter++;
-        ss.verticalAxis = entry.verticalAxis;
-        ss.active = true;
-        m_compositor->setOutputStripScrollState(outputId, ss);
-        entry.pushedToCompositor = true;
+        showStrip(*m_compositor, strip, entry, entry.interactivePanOffset, 0.0);
     }
     clock.requestFrame();
 }
 
-void MotionRuntime::endStripInteractivePan(OutputId outputId)
+void MotionRuntime::endStripInteractivePan(const StripId& strip)
 {
-    const auto it = m_stripEntries.find(outputId);
+    const auto it = m_stripEntries.find(strip);
     if (it == m_stripEntries.end() || !it->second.interactivePan) {
         return;
     }
@@ -638,14 +627,11 @@ void MotionRuntime::endStripInteractivePan(OutputId outputId)
     entry.interactivePan = false;
     const double residual = std::exchange(entry.interactivePanOffset, 0.0);
     if (std::abs(residual) < 1e-3 || (m_compositor && !m_compositor->effectsConfig().animationsEnabled)) {
-        if (m_compositor && entry.pushedToCompositor) {
-            m_compositor->clearOutputStripScrollState(outputId);
-            entry.pushedToCompositor = false;
-        }
+        hideStrip(strip, entry);
         return;
     }
 
-    OutputClock& clock = syncOutputClockFromCompositor(outputId);
+    OutputClock& clock = syncOutputClockFromCompositor(strip.output);
 
     entry.sampler.reset();
     entry.legSeed = static_cast<float>(std::fmod(static_cast<double>(m_stripSeedCounter++) * 0.6180339887498949, 1.0));
@@ -663,10 +649,7 @@ void MotionRuntime::endStripInteractivePan(OutputId outputId)
     // column change, applyStripBatchDelta() retargets this live leg continuously with zero jump.
     if (!entry.animatedView.start(entry.committedView - residual, entry.committedView, std::move(spec))) {
         entry.liveLeg = false;
-        if (m_compositor && entry.pushedToCompositor) {
-            m_compositor->clearOutputStripScrollState(outputId);
-            entry.pushedToCompositor = false;
-        }
+        hideStrip(strip, entry);
         return;
     }
     (void)entry.animatedView.advance();
@@ -675,20 +658,20 @@ void MotionRuntime::endStripInteractivePan(OutputId outputId)
     clock.requestFrame();
 }
 
-void MotionRuntime::cancelStripInteractivePan(OutputId outputId)
+void MotionRuntime::cancelStripInteractivePan(const StripId& strip)
 {
-    endStripInteractivePan(outputId);
+    endStripInteractivePan(strip);
 }
 
-bool MotionRuntime::isStripInteractivePanning(OutputId outputId) const noexcept
+bool MotionRuntime::isStripInteractivePanning(const StripId& strip) const noexcept
 {
-    const auto it = m_stripEntries.find(outputId);
+    const auto it = m_stripEntries.find(strip);
     return it != m_stripEntries.end() && it->second.interactivePan;
 }
 
-double MotionRuntime::stripOffsetForOutput(OutputId outputId) const noexcept
+double MotionRuntime::stripOffset(const StripId& strip) const noexcept
 {
-    const auto it = m_stripEntries.find(outputId);
+    const auto it = m_stripEntries.find(strip);
     if (it == m_stripEntries.end()) {
         return 0.0;
     }
@@ -713,11 +696,40 @@ bool MotionRuntime::hasActiveStripAnimations() const noexcept
 
 void MotionRuntime::forgetStripOutput(OutputId outputId)
 {
-    if (const auto it = m_stripEntries.find(outputId); it != m_stripEntries.end()) {
-        if (m_compositor && it->second.pushedToCompositor) {
-            m_compositor->clearOutputStripScrollState(outputId);
+    std::erase_if(m_stripEntries, [this, outputId](auto& item) {
+        if (item.first.output != outputId) {
+            return false;
         }
-        m_stripEntries.erase(it);
+        hideStrip(item.first, item.second);
+        return true;
+    });
+}
+
+void MotionRuntime::showStrip(Compositor& compositor, const StripId& strip, StripEntry& entry, double offsetPx,
+                              double velocityPx)
+{
+    compositor.setOutputStripScrollState(
+        strip.output,
+        StripScrollState{
+            .output = strip.output,
+            .part = strip.part,
+            .partLogical = entry.partLogical,
+            .workAreaLogical = entry.workAreaLogical,
+            .offsetLogicalPx = offsetPx,
+            .velocityLogicalPxPerSec = velocityPx,
+            .timeSeconds = static_cast<float>(static_cast<double>(entry.sampler.timeAccumMs) / 1000.0),
+            .legSeed = entry.legSeed,
+            .frameCounter = entry.frameCounter++,
+            .verticalAxis = entry.verticalAxis,
+            .active = true,
+        });
+    entry.pushedToCompositor = true;
+}
+
+void MotionRuntime::hideStrip(const StripId& strip, StripEntry& entry)
+{
+    if (m_compositor && std::exchange(entry.pushedToCompositor, false)) {
+        m_compositor->clearStripScrollState(strip);
     }
 }
 
@@ -727,32 +739,21 @@ bool MotionRuntime::advanceStripAnimations(Compositor& compositor, std::uint64_t
     const std::int64_t nowMs = static_cast<std::int64_t>(nowNs / 1'000'000ULL);
     bool anyActive = false;
 
-    for (auto& [oid, entry] : m_stripEntries) {
+    for (auto& [strip, entry] : m_stripEntries) {
         if (!entry.interactivePan && !entry.liveLeg && !entry.fading && !entry.pushedToCompositor) {
             continue;
         }
         if (entry.interactivePan) {
             const double offsetPx = entry.interactivePanOffset;
             const double velPx = entry.sampler.sampleLive(offsetPx, nowMs);
-            StripScrollState ss;
-            ss.output = oid;
-            ss.workAreaLogical = entry.workAreaLogical;
-            ss.offsetLogicalPx = offsetPx;
-            ss.velocityLogicalPxPerSec = velPx;
-            ss.timeSeconds = static_cast<float>(static_cast<double>(entry.sampler.timeAccumMs) / 1000.0);
-            ss.legSeed = entry.legSeed;
-            ss.frameCounter = entry.frameCounter++;
-            ss.verticalAxis = entry.verticalAxis;
-            ss.active = true;
-            compositor.setOutputStripScrollState(oid, ss);
-            entry.pushedToCompositor = true;
+            showStrip(compositor, strip, entry, offsetPx, velPx);
             anyActive = true;
             continue;
         }
         if (entry.liveLeg || entry.fading) {
-            if (const OutputHot* const oh = compositor.outputs().hot(oid)) {
+            if (const OutputHot* const oh = compositor.outputs().hot(strip.output)) {
                 const double hz = oh->refreshMilliHz > 0 ? (static_cast<double>(oh->refreshMilliHz) / 1000.0) : 60.0;
-                tickOutputClock(oid, nowNs, hz);
+                tickOutputClock(strip.output, nowNs, hz);
             }
         }
 
@@ -761,18 +762,7 @@ bool MotionRuntime::advanceStripAnimations(Compositor& compositor, std::uint64_t
             if (entry.animatedView.isAnimating()) {
                 const double offsetPx = entry.committedView - entry.animatedView.value();
                 const double velPx = entry.sampler.sampleLive(offsetPx, nowMs);
-                StripScrollState ss;
-                ss.output = oid;
-                ss.workAreaLogical = entry.workAreaLogical;
-                ss.offsetLogicalPx = offsetPx;
-                ss.velocityLogicalPxPerSec = velPx;
-                ss.timeSeconds = static_cast<float>(static_cast<double>(entry.sampler.timeAccumMs) / 1000.0);
-                ss.legSeed = entry.legSeed;
-                ss.frameCounter = entry.frameCounter++;
-                ss.verticalAxis = entry.verticalAxis;
-                ss.active = true;
-                compositor.setOutputStripScrollState(oid, ss);
-                entry.pushedToCompositor = true;
+                showStrip(compositor, strip, entry, offsetPx, velPx);
                 anyActive = true;
                 continue;
             }
@@ -784,18 +774,7 @@ bool MotionRuntime::advanceStripAnimations(Compositor& compositor, std::uint64_t
             if (entry.sampler.holdsAfterSettle(nowMs)) {
                 const double velPx = entry.sampler.sampleSettleFade(nowMs);
                 if (std::abs(velPx) > 1e-3) {
-                    StripScrollState ss;
-                    ss.output = oid;
-                    ss.workAreaLogical = entry.workAreaLogical;
-                    ss.offsetLogicalPx = 0.0;
-                    ss.velocityLogicalPxPerSec = velPx;
-                    ss.timeSeconds = static_cast<float>(static_cast<double>(entry.sampler.timeAccumMs) / 1000.0);
-                    ss.legSeed = entry.legSeed;
-                    ss.frameCounter = entry.frameCounter++;
-                    ss.verticalAxis = entry.verticalAxis;
-                    ss.active = true;
-                    compositor.setOutputStripScrollState(oid, ss);
-                    entry.pushedToCompositor = true;
+                    showStrip(compositor, strip, entry, 0.0, velPx);
                     anyActive = true;
                     continue;
                 }
@@ -804,7 +783,7 @@ bool MotionRuntime::advanceStripAnimations(Compositor& compositor, std::uint64_t
         }
 
         if (entry.pushedToCompositor) {
-            compositor.clearOutputStripScrollState(oid);
+            compositor.clearStripScrollState(strip);
             entry.pushedToCompositor = false;
         }
     }
@@ -879,7 +858,7 @@ void MotionRuntime::handleCancelStripAnimations(void* ud)
 
 void MotionRuntime::cancelNonInteractiveStripAnimations()
 {
-    for (auto& [oid, entry] : m_stripEntries) {
+    for (auto& [strip, entry] : m_stripEntries) {
         if (entry.interactivePan) {
             continue;
         }
@@ -887,10 +866,7 @@ void MotionRuntime::cancelNonInteractiveStripAnimations()
         entry.liveLeg = false;
         entry.fading = false;
         entry.sampler.reset();
-        if (m_compositor && entry.pushedToCompositor) {
-            m_compositor->clearOutputStripScrollState(oid);
-            entry.pushedToCompositor = false;
-        }
+        hideStrip(strip, entry);
     }
 }
 

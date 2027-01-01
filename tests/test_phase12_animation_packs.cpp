@@ -597,7 +597,7 @@ struct PackScene
         assignPack(motion, PhosphorAnimation::ProfilePaths::ScrollingView, pack);
         comp.setViewFloating(view, false);
         motion.tickOutputClock(out, simNs, 60.0);
-        if (!motion.applyStripBatchDelta(out, 60.0, /*verticalAxis=*/false, RectI{0, 0, kWidth, kHeight})) {
+        if (!motion.applyStripBatchDelta({out}, 60.0, /*verticalAxis=*/false, RectI{0, 0, kWidth, kHeight})) {
             return false;
         }
         simNs += 32'000'000ULL;
@@ -2710,7 +2710,7 @@ private Q_SLOTS:
             QVERIFY(comp.isDesktopPeekActive());
         } else {
             scene.motion.tickOutputClock(scene.out, scene.simNs, 60.0);
-            QVERIFY(scene.motion.applyStripBatchDelta(scene.out, 60.0, /*verticalAxis=*/false));
+            QVERIFY(scene.motion.applyStripBatchDelta({scene.out}, 60.0, /*verticalAxis=*/false));
             scene.simNs += 32'000'000ULL;
             comp.setClockOverrideNs(scene.simNs);
             QVERIFY(scene.motion.advanceStripAnimations(comp, scene.simNs));
@@ -5960,6 +5960,71 @@ private Q_SLOTS:
         QVERIFY2(isSameColor(now, rest, 2), describe(now, rest).constData());
     }
 
+    /// The pack of a strip changes only the part of the output that scrolls.
+    void aStripPackStaysInItsPart()
+    {
+        PackScene scene;
+        if (!scene.gpu.initVulkan(/*enableValidation=*/true, /*preferSoftware=*/true)) {
+            QSKIP(qPrintable(QStringLiteral("Vulkan unavailable: ") + scene.gpu.lastError()));
+        }
+        QVERIFY(scene.init(/*hdr=*/false, {QStringLiteral("strip-carousel")}));
+        Compositor& comp = scene.comp;
+        std::array<ShmWindow, 2> windows;
+        const auto cleanup = qScopeGuard([&] {
+            std::ranges::for_each(windows, &ShmWindow::destroy);
+        });
+        for (const std::size_t i : {0u, 1u}) {
+            QVERIFY(windows[i].createAndMap(scene.client, comp, 80, 80, 0xFF808080u));
+            const RectI frame{20 + static_cast<std::int32_t>(i) * 120, 40, 80, 80};
+            QVERIFY(comp.setViewGeometry(comp.stackingOrder().back(), frame, false, true, true));
+        }
+        const QImage rest = scene.picture();
+        EffectsConfig cfg = comp.effectsConfig();
+        cfg.animationsEnabled = true;
+        comp.setEffectsConfig(cfg);
+        assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingView, QStringLiteral("strip-carousel"));
+        scene.motion.tickOutputClock(scene.out, scene.simNs, 60.0);
+        const std::array<RectI, 2> parts{RectI{0, 0, 120, PackScene::kHeight}, RectI{120, 0, 120, PackScene::kHeight}};
+        const auto changesIn = [&](const QImage& now, const RectI& part) {
+            int changed = 0;
+            for (int y = part.y; y < part.bottom(); ++y) {
+                for (int x = part.x; x < part.right(); ++x) {
+                    changed += isSameColor(now.pixelColor(x, y), rest.pixelColor(x, y), 2) ? 0 : 1;
+                }
+            }
+            return changed;
+        };
+        const auto nextPicture = [&] {
+            scene.simNs += 32'000'000ULL;
+            comp.setClockOverrideNs(scene.simNs);
+            return scene.picture();
+        };
+        // No layout tells the places of the windows here, so only the pack changes the picture.
+        QVERIFY(scene.motion.applyStripBatchDelta({.output = scene.out, .part = 1}, 900.0, /*verticalAxis=*/false,
+                                                  parts[0], parts[0]));
+        // The pack shows the speed, which grows over the first frames.
+        (void)nextPicture();
+        (void)nextPicture();
+        std::uint64_t drawsBefore = scene.controller.augmentedDrawCount();
+        QImage now = nextPicture();
+        QCOMPARE(scene.controller.augmentedDrawCount(), drawsBefore + 1);
+        QCOMPARE_GT(changesIn(now, parts[0]), 0);
+        QCOMPARE(changesIn(now, parts[1]), 0);
+
+        // The other part starts later, and the strip of the first one goes on.
+        QVERIFY(scene.motion.applyStripBatchDelta({.output = scene.out, .part = 2}, -900.0, /*verticalAxis=*/true,
+                                                  parts[1], parts[1]));
+        (void)nextPicture();
+        (void)nextPicture();
+        drawsBefore = scene.controller.augmentedDrawCount();
+        now = nextPicture();
+        QCOMPARE(scene.controller.augmentedDrawCount(), drawsBefore + 2);
+        QVERIFY(scene.motion.stripOffset({.output = scene.out, .part = 1}) != 0.0);
+        QCOMPARE_GT(changesIn(now, parts[0]), 0);
+        QCOMPARE_GT(changesIn(now, parts[1]), 0);
+        QCOMPARE(scene.gpu.validationErrorCount(), std::uint64_t{0});
+    }
+
     void aStripPackKeepsTheColorsOfTheDesktop_data()
     {
         QTest::addColumn<QString>("pack");
@@ -5996,7 +6061,7 @@ private Q_SLOTS:
         comp.setEffectsConfig(cfg);
         assignPack(scene.motion, PhosphorAnimation::ProfilePaths::ScrollingView, pack);
         scene.motion.tickOutputClock(scene.out, scene.simNs, 60.0);
-        QVERIFY(scene.motion.applyStripBatchDelta(scene.out, 120.0, /*verticalAxis=*/false,
+        QVERIFY(scene.motion.applyStripBatchDelta({scene.out}, 120.0, /*verticalAxis=*/false,
                                                   RectI{0, 40, PackScene::kWidth, PackScene::kHeight - 40}));
         scene.simNs += 32'000'000ULL;
         comp.setClockOverrideNs(scene.simNs);
@@ -6105,10 +6170,10 @@ private Q_SLOTS:
         simNs = 2'000'000'000ULL;
         comp.setClockOverrideNs(simNs);
         motion.tickOutputClock(outId, simNs, 60.0);
-        QVERIFY(motion.applyStripBatchDelta(outId, 120.0, /*verticalAxis=*/false, RectI{0, 0, 240, 160}));
+        QVERIFY(motion.applyStripBatchDelta({outId}, 120.0, /*verticalAxis=*/false, RectI{0, 0, 240, 160}));
         QVERIFY(motion.hasActiveStripAnimations());
         // Mid-flight retarget with PreserveVelocity.
-        QVERIFY(motion.applyStripBatchDelta(outId, 60.0, /*verticalAxis=*/false, RectI{0, 0, 240, 160}));
+        QVERIFY(motion.applyStripBatchDelta({outId}, 60.0, /*verticalAxis=*/false, RectI{0, 0, 240, 160}));
         simNs += 32'000'000ULL;
         comp.setClockOverrideNs(simNs);
         QVERIFY(motion.advanceStripAnimations(comp, simNs));
@@ -6130,7 +6195,7 @@ private Q_SLOTS:
                      QStringLiteral("Expected green uBelow backdrop in strip gap, got g=%1").arg(gapBelowPx.green())));
 
         // applyStripImmediateDelta must cancel active strip animation and clear compositor state on next advance.
-        motion.applyStripImmediateDelta(outId, 10.0, /*verticalAxis=*/false, RectI{0, 0, 240, 160});
+        motion.applyStripImmediateDelta({outId}, 10.0, /*verticalAxis=*/false, RectI{0, 0, 240, 160});
         QVERIFY(!motion.hasActiveStripAnimations());
         simNs += 16'000'000ULL;
         comp.setClockOverrideNs(simNs);
