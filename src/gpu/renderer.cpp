@@ -38,6 +38,20 @@ Q_LOGGING_CATEGORY(lcPhosphorRenderer, "phosphor.gpu.renderer")
     return (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
 }
 
+/// What a pack that draws into the scene of @p outPlan must know about it.
+[[nodiscard]] PackOutputColor packOutputColor(const OutputFramePlan& outPlan, bool effectiveHdr) noexcept
+{
+    PackOutputColor color;
+    if (effectiveHdr) {
+        color.isLinear = true;
+        color.peak =
+            std::max(outPlan.colorDescription.maxLuminanceNits / std::max(outPlan.sdrBrightnessNits, 1.0f), 1.0f);
+        color.matrix = computePrimariesMatrixStd140(namedPrimariesCoords(ColorPrimaries::Srgb),
+                                                    outPlan.colorDescription.primariesCoords);
+    }
+    return color;
+}
+
 [[nodiscard]] std::array<float, 4> convertSolidColorForOutput(const QuadDrawItem& item, const OutputFramePlan& outPlan,
                                                               bool effectiveHdr) noexcept
 {
@@ -4743,8 +4757,8 @@ std::uint32_t Renderer::submitFramePlan(Compositor& compositor, const FramePlan&
         if (!out.customShaderDraws.empty()) {
             auto [lookupCtx, texLookup] = makeCustomLookup(out.output);
             texLookup.userData = &lookupCtx;
-            (void)m_customShaders.prepareFrameDraws(out, cb, sceneRt, sceneRpDesc, po.effectiveHdr, texLookup,
-                                                    m_frameSerial);
+            (void)m_customShaders.prepareFrameDraws(out, cb, sceneRt, sceneRpDesc,
+                                                    packOutputColor(out, po.effectiveHdr), texLookup, m_frameSerial);
         }
 
         encodeCrossfades(cb, po.crossfades, QSize(out.pixelWidth, out.pixelHeight));

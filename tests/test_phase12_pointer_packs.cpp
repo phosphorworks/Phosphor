@@ -9,6 +9,9 @@
 
 #include <PhosphorSurface/DecorationProfile.h>
 
+#include <QColor>
+#include <QDir>
+#include <QFile>
 #include <QGuiApplication>
 #include <QImage>
 #include <QTemporaryDir>
@@ -469,7 +472,8 @@ struct PointerTestEnv
     HwCursorTestBackend* hwBackend = nullptr;
     bool ok = false;
 
-    bool init(std::int32_t w = 640, std::int32_t h = 480, double scale = 1.0, bool useHwCursorBackend = false)
+    bool init(std::int32_t w = 640, std::int32_t h = 480, double scale = 1.0, bool useHwCursorBackend = false,
+              const QString& packsDir = QString::fromUtf8(PHOSPHOR_POINTER_PACKS_DIR))
     {
         if (!runtimeDir.isValid()) {
             return false;
@@ -488,6 +492,7 @@ struct PointerTestEnv
         spec.width = w;
         spec.height = h;
         spec.scale = scale;
+        spec.hdrCapable = true;
         spec.x = 0;
         spec.y = 0;
 
@@ -523,7 +528,7 @@ struct PointerTestEnv
         renderer.onOutputAdded(outputId, w, h);
 
         controller.attach(compositor, renderer);
-        controller.addPackSearchPath(QString::fromUtf8(PHOSPHOR_POINTER_PACKS_DIR));
+        controller.addPackSearchPath(packsDir);
 
         SoftwareCursorState cur;
         cur.logicalX = 80;
@@ -618,6 +623,43 @@ int countMagentaPixelsInRect(const QImage& img, const QRect& rect)
     return count;
 }
 
+/// Writes the packs "flat" and "flat-multipass" to @p dir. Each draws the opaque color @p color around the pointer.
+bool writeFlatPacks(const QString& dir, const QColor& color)
+{
+    const auto write = [](const QString& path, const QByteArray& content) {
+        QFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(content) == content.size();
+    };
+    const QByteArray value =
+        QStringLiteral("vec4(%1, %2, %3, 1.0)").arg(color.redF()).arg(color.greenF()).arg(color.blueF()).toUtf8();
+    const QByteArray start = "#version 450\n#include <pointer_uniforms.glsl>\n";
+    if (!QFile::link(QString::fromUtf8(PHOSPHOR_POINTER_PACKS_DIR) + QStringLiteral("/shared"),
+                     dir + QStringLiteral("/shared"))) {
+        return false;
+    }
+    for (const bool multipass : {false, true}) {
+        const QByteArray id = multipass ? "flat-multipass" : "flat";
+        const QString pack = dir + QLatin1Char('/') + QString::fromUtf8(id);
+        const QByteArray buffers = multipass ? R"("multipass": true, "bufferShaders": ["buffer.frag"],)" : "";
+        const QByteArray metadata = R"({"id": ")" + id + R"(", "name": "Flat", "description": "One color.",
+            "author": "Test", "version": "1.0", "category": "Test", "fragmentShader": "effect.frag", )"
+            + buffers
+            + R"("layer": "above", "reach": 60, "trailSeconds": 5.0, "trailWindowSeconds": 0.5, "parameters": []})";
+        const QByteArray effect = multipass
+            ? "#include <pointer_multipass.glsl>\nvec4 pPointer(vec2 uv) { return texture(iChannel0, uv); }\n"
+            : "vec4 pPointer(vec2 uv) { return " + value + "; }\n";
+        if (!QDir().mkpath(pack) || !write(pack + QStringLiteral("/metadata.json"), metadata)
+            || !write(pack + QStringLiteral("/effect.frag"), effect)
+            || (multipass
+                && !write(pack + QStringLiteral("/buffer.frag"),
+                          start + "layout(location = 0) out vec4 fragColor;\nvoid main() { fragColor = " + value
+                              + "; }\n"))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 class Phase12PointerPacksTest : public QObject
@@ -651,6 +693,58 @@ private Q_SLOTS:
             QVERIFY(prog->vertexShader.isValid());
             QVERIFY(prog->fragmentShader.isValid());
         }
+    }
+
+    void aPackDrawsTheColorThatItNames_data()
+    {
+        QTest::addColumn<QString>("pack");
+        QTest::addColumn<bool>("hdr");
+        QTest::addColumn<QColor>("color");
+        for (const QString& pack : {QStringLiteral("flat"), QStringLiteral("flat-multipass")}) {
+            for (const bool hdr : {false, true}) {
+                const char* const output = hdr ? "HDR" : "SDR";
+                QTest::addRow("%s, gray on %s", qPrintable(pack), output) << pack << hdr << QColor(128, 128, 128);
+                QTest::addRow("%s, orange on %s", qPrintable(pack), output) << pack << hdr << QColor(224, 128, 32);
+            }
+        }
+    }
+
+    void aPackDrawsTheColorThatItNames()
+    {
+        QFETCH(const QString, pack);
+        QFETCH(const bool, hdr);
+        QFETCH(const QColor, color);
+        QTemporaryDir packs;
+        QVERIFY(packs.isValid() && writeFlatPacks(packs.path(), color));
+        PointerTestEnv env;
+        if (!env.init(640, 480, 1.0, false, packs.path())) {
+            QSKIP("Vulkan/QRhi unavailable in test environment");
+        }
+        QVERIFY(env.compositor.setOutputHdr(env.outputId, hdr));
+        const std::uint64_t program = env.controller.requestBakePack(pack);
+        QVERIFY(program != 0 && waitForAllReady(env.renderer.shaderBaker()));
+        QVERIFY(isPackBakedReady(env.renderer.shaderBaker(), program));
+
+        // The background has the same color first, so it shows what the output gets for this color.
+        const auto shown = [&](std::uint32_t time) {
+            QImage image;
+            renderDrivenFrame(env, time, /*forceRenderAll=*/true);
+            return env.renderer.captureOutput(env.compositor, env.outputId, image) ? image.pixelColor(300, 180)
+                                                                                   : QColor();
+        };
+        env.compositor.setBackgroundColor({color.redF(), color.greenF(), color.blueF(), 1.0f});
+        const QColor wanted = shown(50);
+        env.compositor.setBackgroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+        QCOMPARE(shown(60), QColor(0, 0, 0));
+
+        env.controller.setPointerChain(makeSinglePackProfile(pack));
+        env.compositor.injectPointerMotionAbsolute(100, 280.0, 200.0);
+        env.compositor.injectPointerMotionAbsolute(116, 320.0, 200.0);
+        const QColor drawn = shown(132);
+        QVERIFY(env.controller.augmentedDrawCount() >= 1ULL);
+        QVERIFY2(std::abs(drawn.red() - wanted.red()) <= 2 && std::abs(drawn.green() - wanted.green()) <= 2
+                     && std::abs(drawn.blue() - wanted.blue()) <= 2,
+                 qPrintable(QStringLiteral("drawn %1, wanted %2").arg(drawn.name(), wanted.name())));
     }
 
     void testCometMotionTrailDamageInflationAndZeroCostIdle()

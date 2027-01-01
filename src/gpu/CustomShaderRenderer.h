@@ -32,6 +32,15 @@
 
 namespace Phosphor {
 
+/// What the target of a pack is, and what its output can show.
+struct PackOutputColor
+{
+    bool isLinear = false; ///< The linear scene of an HDR output. Otherwise the target holds sRGB values.
+    float peak = 1.0f; ///< The brightest white relative to SDR white.
+    /// From linear light with sRGB primaries to the primaries of a linear target, as a std140 mat3.
+    std::array<float, 12> matrix{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+};
+
 /// Lookup callback provided by Renderer so CustomShaderRenderer can bind live client or external GPU textures.
 struct CustomTextureLookup
 {
@@ -130,8 +139,8 @@ public:
     /// Uploads dirty grids, user textures, audio spectrum, dynamic UBOs, and runs multipass buffer passes.
     /// Returns true if any custom draw is ready to render in this pass.
     bool prepareFrameDraws(const OutputFramePlan& plan, QRhiCommandBuffer* cb, QRhiRenderTarget* rt,
-                           QRhiRenderPassDescriptor* rpDesc, bool effectiveHdr, const CustomTextureLookup& texLookup,
-                           std::uint64_t frameSerial);
+                           QRhiRenderPassDescriptor* rpDesc, const PackOutputColor& outputColor,
+                           const CustomTextureLookup& texLookup, std::uint64_t frameSerial);
 
     /// Prepare all custom shader draws in an offscreen pass @p plan outside an active render pass.
     bool prepareOffscreenDraws(const OffscreenPassPlan& plan, QRhiCommandBuffer* cb, QRhiRenderTarget* rt,
@@ -248,13 +257,13 @@ private:
     bool uploadAudioSpectrumIfDirty(QRhi* rhi, QRhiResourceUpdateBatch* batch, std::uint64_t frameSerial);
     void drainRetiredMultipass(std::uint64_t completedGpuSerial);
     void fillSinglePassUbo(const CustomShaderDrawData& data, std::span<const PointerTrailDrawData> pointerTrails,
-                           float itemOpacity, bool effectiveHdr, bool backdropBound, bool userTex0Bound,
-                           const std::array<float, 4>& dateVec, const std::array<QSize, 4>& texSizes, int audioBars,
-                           char* dstBytes) const;
+                           float itemOpacity, const PackOutputColor& outputColor, bool backdropBound,
+                           bool userTex0Bound, const std::array<float, 4>& dateVec,
+                           const std::array<QSize, 4>& texSizes, int audioBars, char* dstBytes) const;
     bool prepareDrawList(std::span<const QuadDrawItem> draws, std::span<const CustomShaderDrawData> customDraws,
                          std::span<const PointerTrailDrawData> pointerTrails, std::uint32_t outputKeyRaw,
-                         double planScale, bool effectiveHdr, QRhiCommandBuffer* cb, QRhiRenderTarget* rt,
-                         QRhiRenderPassDescriptor* rpDesc, const CustomTextureLookup& texLookup,
+                         double planScale, const PackOutputColor& outputColor, QRhiCommandBuffer* cb,
+                         QRhiRenderTarget* rt, QRhiRenderPassDescriptor* rpDesc, const CustomTextureLookup& texLookup,
                          std::uint64_t frameSerial);
     void resolveSlotTextures(const QuadDrawItem& item, const CustomShaderDrawData& data,
                              const CustomTextureLookup& texLookup, double planScale, std::uint64_t frameSerial,

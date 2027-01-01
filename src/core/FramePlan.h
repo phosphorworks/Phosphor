@@ -107,7 +107,7 @@ enum class CustomShaderFboExtent : std::uint8_t {
 enum class CustomShaderUniformProfile : std::uint8_t {
     Animation = 0, ///< BaseUniforms (672) + AnimationUniformExtension (720)
     Surface = 1, ///< SurfaceUniforms (672) for packs/surface/* shaders
-    Pointer = 2, ///< BaseUniforms (672) + PointerUniformsTail (608) for packs/pointer/* shaders
+    Pointer = 2, ///< BaseUniforms (672) + PointerUniformsTail (672) for packs/pointer/* shaders
 };
 
 /// Pure-POD pointer-tail payload for DrawOpKind::PointerTrailPass draws, stored in FrameArena.
@@ -154,7 +154,6 @@ struct CustomShaderDrawData
     bool isReversed = false; ///< iIsReversed (1 on reverse legs)
     bool hasOldWindow = false; ///< iHasOldWindow (1 when uOldWindow is bound)
     bool hasSurfaceLayer = false; ///< iHasSurfaceLayer (1 when uSurfaceLayer is bound)
-    bool outputLinearColor = false; ///< iOutputLinearColor (1 for HDR linear render targets)
 
     float time = 0.0f; ///< iTime
     float timeDelta = 0.0f; ///< iTimeDelta (seconds)
