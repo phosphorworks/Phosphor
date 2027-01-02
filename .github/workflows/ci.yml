@@ -6,9 +6,9 @@
 # This file passes only what differs for Phosphor.
 #
 # phosphor-libs, phosphor-engine-libs, phosphor-mode-scrolling,
-# phosphor-components, and phosphor-shader-packs come from the commits pinned in
-# cmake/PhosphorCompositorDependencies.cmake. The Nix package builds
-# phosphor-libs as its own derivation, which the shared CI caches.
+# phosphor-mode-tiling, phosphor-components, and phosphor-shader-packs come from
+# the commits pinned in cmake/PhosphorCompositorDependencies.cmake. The Nix
+# package builds phosphor-libs as its own derivation, which the shared CI caches.
 
 name: CI
 
@@ -48,13 +48,15 @@ jobs:
         test -e result/share/wayland-sessions/phosphor.desktop || { echo "::error::the package installed no wayland session desktop file"; exit 1; }
         test -d result/share/phosphor-works/shaders/animations || { echo "::error::the package installed no animation shader packs"; exit 1; }
         test -f result/lib/phosphor-works/phosphor/plugins/placement-engine/scrolling.so || { echo "::error::the package installed no scrolling.so placement mode plugin"; exit 1; }
+        test -f result/lib/phosphor-works/phosphor/plugins/placement-engine/autotile.so || { echo "::error::the package installed no autotile.so placement mode plugin"; exit 1; }
         test -f result/lib/qt-6/plugins/phosphor-works/control/phosphor.so || { echo "::error::the package installed no phosphor.so control module"; exit 1; }
         for plugin in placement.so placement-snapping.so placement-tiling.so placement-scrolling.so; do
           test ! -e "result/lib/qt-6/plugins/phosphor-works/control/$plugin" || { echo "::error::the package must not ship $plugin"; exit 1; }
         done
         if compgen -G "result/share/phosphor-works/translations/phosphor-components_*.qm" >/dev/null || \
+           compgen -G "result/share/phosphor-works/translations/phosphor-design_*.qm" >/dev/null || \
            compgen -G "result/share/phosphor-works/translations/phosphor-settings_*.qm" >/dev/null; then
-          echo "::error::the package must not ship phosphor-components or phosphor-settings translation catalogs"
+          echo "::error::the package must not ship phosphor-components, phosphor-design, or phosphor-settings translation catalogs"
           exit 1
         fi
         test -s result/share/phosphor-works/phosphor/facet-abi.txt || { echo "::error::the package installed no facet-abi.txt manifest"; exit 1; }

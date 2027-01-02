@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # The Arch packages CI installs to configure, build, and test Phosphor and the
-# phosphor-libs, phosphor-engine-libs, phosphor-mode-scrolling, and
-# phosphor-components trees it pins.
+# phosphor-libs, phosphor-engine-libs, phosphor-mode-scrolling,
+# phosphor-mode-tiling, and phosphor-components trees it pins.
 # One package per line. A comment after `#` is ignored.
 base-devel
 git

@@ -1,29 +1,30 @@
 # SPDX-FileCopyrightText: 2026 Phosphor Works Team
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# What Phosphor builds from that is not in this repository: the phosphor-libs,
-# phosphor-engine-libs, phosphor-mode-scrolling, phosphor-components, and
-# phosphor-shader-packs commits and the branding release it builds against,
-# pinned to their archives by version, URL and SHA-256.
+# This module pins the external dependencies that Phosphor builds against.
+# It pins phosphor-libs, phosphor-engine-libs, phosphor-mode-scrolling,
+# phosphor-mode-tiling, phosphor-components, phosphor-shader-packs, and the
+# branding release by version, URL and SHA-256.
 #
-# In the workspace superbuild (or when an outer project already added
-# phosphor-libs, phosphor-engine-libs, phosphor-mode-scrolling,
-# phosphor-components, and phosphor-shader-packs), their targets already exist
-# and this module reuses them without fetching anything.
+# In the workspace superbuild or an outer project, existing targets already
+# satisfy these dependencies. This module reuses those targets without fetching
+# anything.
 #
 # How each dependency is obtained otherwise, in order:
 #
 #   1. PHOSPHOR_DEPS_ARCHIVES names a directory holding the pinned archives
 #      under their FILE names. Checked against SHA-256 and extracted without
 #      network access or CPM.
-#   2. PHOSPHOR_LIBS_GIT_REF or PHOSPHOR_MODE_SCROLLING_GIT_REF names a branch,
-#      tag or commit for CPM to clone that repository from.
+#   2. PHOSPHOR_LIBS_GIT_REF, PHOSPHOR_MODE_SCROLLING_GIT_REF, or
+#      PHOSPHOR_MODE_TILING_GIT_REF names a branch, tag or commit for CPM to
+#      clone that repository from.
 #   3. Otherwise CPM.cmake (pinned by hash) downloads the pinned archive into
 #      CPM_SOURCE_CACHE (.cache/cpm at this repository's root by default).
 #
 # CPM's own override applies to 2 and 3: -DCPM_phosphor-libs_SOURCE=<dir>,
 # -DCPM_phosphor-engine-libs_SOURCE=<dir>,
 # -DCPM_phosphor-mode-scrolling_SOURCE=<dir>,
+# -DCPM_phosphor-mode-tiling_SOURCE=<dir>,
 # -DCPM_phosphor-components_SOURCE=<dir>, and
 # -DCPM_phosphor-shader-packs_SOURCE=<dir> build against local sibling
 # checkouts.
@@ -39,35 +40,42 @@ if(NOT PHOSPHOR_FORGE)
 endif()
 
 # ─── Pins ────────────────────────────────────────────────────────────────────
-set(PHOSPHOR_COMPOSITOR_DEPS phosphor-libs phosphor-engine-libs phosphor-mode-scrolling phosphor-components phosphor-shader-packs branding)
+set(PHOSPHOR_COMPOSITOR_DEPS phosphor-libs phosphor-engine-libs phosphor-mode-scrolling phosphor-mode-tiling phosphor-components phosphor-shader-packs branding)
 
 # The phosphor-libs commit (LGPL-2.1-or-later, phosphorworks/phosphor-libs)
 # Phosphor builds against. A commit, not a release, so VERSION is the hash.
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_VERSION "85bf7c428dbd424fa32dc7ab6123ae662d93b9ae")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_URL "${PHOSPHOR_FORGE}/phosphor-libs/archive/85bf7c428dbd424fa32dc7ab6123ae662d93b9ae.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_FILE "phosphor-libs-85bf7c428dbd424fa32dc7ab6123ae662d93b9ae.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_SHA256 "7594934f61f3f002ea8ee2f7402eee2cf1ae92fecbc95cc5db189463da43af32")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_VERSION "072cf53ac473a0bd7dd8164e7fa6a011f42a196c")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_URL "${PHOSPHOR_FORGE}/phosphor-libs/archive/072cf53ac473a0bd7dd8164e7fa6a011f42a196c.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_FILE "phosphor-libs-072cf53ac473a0bd7dd8164e7fa6a011f42a196c.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_SHA256 "285b6f095c7ae1cf9ee4abac9dadc100cac35cea3cc1bc75f71c12516932c8ce")
 
 # The phosphor-engine-libs commit (LGPL-2.1-or-later, phosphorworks/phosphor-engine-libs)
 # whose placement engines and EngineRuntime Phosphor embeds in-process.
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_VERSION "ea17677a164db0e78291e3b2d72880de11dfcade")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_URL "${PHOSPHOR_FORGE}/phosphor-engine-libs/archive/ea17677a164db0e78291e3b2d72880de11dfcade.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_FILE "phosphor-engine-libs-ea17677a164db0e78291e3b2d72880de11dfcade.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_SHA256 "caacf6e6bdaf16d09241051817aa3206edf1a293e2c2a93dae742220e67c8bcf")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_VERSION "8e0c30942249d03965f07f57960e26e51de44a92")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_URL "${PHOSPHOR_FORGE}/phosphor-engine-libs/archive/8e0c30942249d03965f07f57960e26e51de44a92.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_FILE "phosphor-engine-libs-8e0c30942249d03965f07f57960e26e51de44a92.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_SHA256 "717d20c80aa32ac81c3e0acfa05f630490f13fc856ee82d523ff11dd0e38383c")
 
 # The phosphor-mode-scrolling commit (LGPL-2.1-or-later, phosphorworks/phosphor-mode-scrolling)
 # whose PhosphorScrollModePlugin (scrolling.so) Phosphor embeds in-process.
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_VERSION "ae3ddda23df30a8a01d379bbe877ce99eacd26f9")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_URL "${PHOSPHOR_FORGE}/phosphor-mode-scrolling/archive/ae3ddda23df30a8a01d379bbe877ce99eacd26f9.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_FILE "phosphor-mode-scrolling-ae3ddda23df30a8a01d379bbe877ce99eacd26f9.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_SHA256 "4687e81ae83ea3a186445672feba5e1592f70e6fe2d142a4a1850b951d9953c8")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_VERSION "8466db98f3362b282402957b76ec11b4118b380f")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_URL "${PHOSPHOR_FORGE}/phosphor-mode-scrolling/archive/8466db98f3362b282402957b76ec11b4118b380f.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_FILE "phosphor-mode-scrolling-8466db98f3362b282402957b76ec11b4118b380f.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_SHA256 "eccac9df62b6b4b5e9979ab87ade3b8377b9e778b412f7f1e9a2e689e05ac789")
+
+# The phosphor-mode-tiling commit (LGPL-2.1-or-later, phosphorworks/phosphor-mode-tiling)
+# whose PhosphorAutotileModePlugin (autotile.so) Phosphor embeds in-process.
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-tiling_VERSION "2b82d26e4ed8dee9f978bed6dd501d5b594da63f")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-tiling_URL "${PHOSPHOR_FORGE}/phosphor-mode-tiling/archive/2b82d26e4ed8dee9f978bed6dd501d5b594da63f.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-tiling_FILE "phosphor-mode-tiling-2b82d26e4ed8dee9f978bed6dd501d5b594da63f.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-tiling_SHA256 "b7c55b71ac2906380d47c7f931888b0611af8e6cfdf85b946fc0112b0a57aa3e")
 
 # The phosphor-components commit (LGPL-2.1-or-later, phosphorworks/phosphor-components)
 # whose Phosphor.Components QML module the in-process overlays render with.
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_VERSION "e16404114ebede0bd3c76417db72257eda41451a")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_URL "${PHOSPHOR_FORGE}/phosphor-components/archive/e16404114ebede0bd3c76417db72257eda41451a.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_FILE "phosphor-components-e16404114ebede0bd3c76417db72257eda41451a.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_SHA256 "e7c1e2f1cfd567c3bcc3e855ceca933ed628138cbaed60647c948c90f3fe8c2d")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_VERSION "7de49d94aeb0e34bdfa95fa5a8123073c1cd41ab")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_URL "${PHOSPHOR_FORGE}/phosphor-components/archive/7de49d94aeb0e34bdfa95fa5a8123073c1cd41ab.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_FILE "phosphor-components-7de49d94aeb0e34bdfa95fa5a8123073c1cd41ab.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-components_SHA256 "ad9f4f770f7d8dc20e05965b8c7ffd2f854b0946579ced879d35b437d92cb290")
 
 # The shader packs commit (LGPL-2.1-or-later with GPL-3.0-or-later and BSD-3-Clause
 # files, phosphorworks/phosphor-shader-packs): animation, surface, pointer, overlay
@@ -193,6 +201,8 @@ set(PHOSPHOR_LIBS_GIT_REF "" CACHE STRING
     "Build phosphor-libs from this git branch, tag or commit instead of the pinned archive.")
 set(PHOSPHOR_MODE_SCROLLING_GIT_REF "" CACHE STRING
     "Build phosphor-mode-scrolling from this git branch, tag or commit instead of the pinned archive.")
+set(PHOSPHOR_MODE_TILING_GIT_REF "" CACHE STRING
+    "Build phosphor-mode-tiling from this git branch, tag or commit instead of the pinned archive.")
 
 if(NOT PHOSPHOR_DEPS_ARCHIVES AND NOT COMMAND CPMAddPackage)
     if(NOT DEFINED CPM_SOURCE_CACHE AND NOT DEFINED ENV{CPM_SOURCE_CACHE})
@@ -352,6 +362,37 @@ macro(phosphor_compositor_add_phosphor_mode_scrolling)
         endif()
         if(NOT TARGET PhosphorScrollModePlugin)
             message(FATAL_ERROR "phosphor-mode-scrolling did not define PhosphorScrollModePlugin")
+        endif()
+    endif()
+endmacro()
+
+macro(phosphor_compositor_add_phosphor_mode_tiling)
+    if(TARGET PhosphorAutotileModePlugin)
+        # Already added by the workspace superbuild or an outer project.
+    else()
+        if(NOT TARGET PhosphorEngineRuntime::PhosphorEngineRuntime)
+            message(FATAL_ERROR "phosphor_compositor_add_phosphor_mode_tiling() requires phosphor-engine-libs first")
+        endif()
+        if(PROJECT_IS_TOP_LEVEL AND NOT DEFINED PHOSPHOR_MODE_TILING_BUILD_SETTINGS)
+            set(PHOSPHOR_MODE_TILING_BUILD_SETTINGS OFF CACHE BOOL
+                "Build the placement-tiling settings control module")
+        endif()
+        if(PHOSPHOR_DEPS_ARCHIVES)
+            phosphor_compositor_fetch_dependency(phosphor-mode-tiling)
+            set(phosphor-mode-tiling_BINARY_DIR "${CMAKE_BINARY_DIR}/_deps/phosphor-mode-tiling-build")
+            add_subdirectory("${phosphor-mode-tiling_SOURCE_DIR}" "${phosphor-mode-tiling_BINARY_DIR}")
+        elseif(PHOSPHOR_MODE_TILING_GIT_REF)
+            CPMAddPackage(NAME phosphor-mode-tiling
+                          GIT_REPOSITORY "${PHOSPHOR_FORGE}/phosphor-mode-tiling.git"
+                          GIT_TAG "${PHOSPHOR_MODE_TILING_GIT_REF}"
+                          GIT_SHALLOW NO)
+        else()
+            CPMAddPackage(NAME phosphor-mode-tiling
+                          URL "${PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-tiling_URL}"
+                          URL_HASH SHA256=${PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-tiling_SHA256})
+        endif()
+        if(NOT TARGET PhosphorAutotileModePlugin)
+            message(FATAL_ERROR "phosphor-mode-tiling did not define PhosphorAutotileModePlugin")
         endif()
     endif()
 endmacro()

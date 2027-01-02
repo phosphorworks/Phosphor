@@ -2320,8 +2320,10 @@ void TestTouchpadGestures::aColumnComesIntoViewAfterAChangeOfItsStrip()
         break;
     case StripChange::Scale:
         QVERIFY(comp.setOutputScale(scene.output, 1.5));
-        // The engine takes the new size later.
-        QTRY_VERIFY(scene.placeOf(views[4]) && scene.placeOf(views[4])->x() < 600);
+        // The engine applies the new size after the geometry debounce, while strip queries project it at once.
+        QTRY_VERIFY((comp.layoutTransactions().entryFor(views[4])
+                     && comp.layoutTransactions().entryFor(views[4])->targetGeometry.x < 600)
+                    || comp.viewFrameGeometry(views[4]).x < 600);
         break;
     case StripChange::Gap:
         scene.controller->runtime()->settings()->setInnerGap(40);
