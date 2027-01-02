@@ -3370,7 +3370,7 @@ public:
     void clearStripScrollState(const StripId& strip);
     /// Clears the state of each strip of the output.
     void clearOutputStripScrollState(OutputId outputId);
-    /// The first strip of the output that scrolls.
+    /// The first strip of the output that scrolls. No strip shows while the session is locked.
     [[nodiscard]] const StripScrollState* activeStripScrollForOutput(OutputId outputId) const noexcept;
     [[nodiscard]] const StripScrollState* activeStripScroll(const StripId& strip) const noexcept;
     [[nodiscard]] std::span<const StripScrollState> stripScrollStates() const noexcept
@@ -4589,6 +4589,8 @@ private:
     /// Moves the target of a morph to the geometry that its view has now: something else placed the window, or the
     /// client rounded its size. What is shown goes on without a jump.
     void followMorphTarget(LayoutCrossfadeState& cf, const ViewHot& vh);
+    /// Shows each strip at its place at rest at once. A pan that a touchpad still holds goes on.
+    void endStripScrolls();
     /// How far @p frame of @p viewId is from its place in a strip on @p output, when the layout keeps it out of view.
     /// Zero in view. Nothing when the view is out of view and no strip that shows has a place for it.
     [[nodiscard]] std::optional<std::array<std::int32_t, 2>> parkedOffset(ViewId viewId, OutputId output,

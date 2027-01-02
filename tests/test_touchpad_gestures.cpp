@@ -712,10 +712,17 @@ enum class WhenFloats {
     Waiting,
 };
 
+enum class LockedIn {
+    Scroll,
+    HeldPan,
+    Wait,
+};
+
 } // namespace
 
 Q_DECLARE_METATYPE(Leaves)
 Q_DECLARE_METATYPE(WhenFloats)
+Q_DECLARE_METATYPE(LockedIn)
 
 class TestTouchpadGestures : public QObject
 {
@@ -742,6 +749,8 @@ private Q_SLOTS:
     void aWindowThatLeavesBeforeTheNextFrameDepartsFromItsPlace();
     void aScrollMovesOnlyTheWindowsOfItsWorkspace();
     void anX11WindowTakesItsTargetBeforeTheOthers();
+    void aLockEndsTheScrollOfAStrip_data();
+    void aLockEndsTheScrollOfAStrip();
 };
 
 void TestTouchpadGestures::motionRuntimeInteractivePanAndZeroJumpHandoff()
@@ -2414,6 +2423,106 @@ void TestTouchpadGestures::anX11WindowTakesItsTargetBeforeTheOthers()
     QVERIFY(scene.rest());
     QCOMPARE(comp.views().hot(view)->geometry, target);
     QCOMPARE(comp.views().hot(view)->strip.id, StripId{.output = scene.output});
+}
+
+void TestTouchpadGestures::aLockEndsTheScrollOfAStrip_data()
+{
+    QTest::addColumn<LockedIn>("in");
+    QTest::newRow("a scroll") << LockedIn::Scroll;
+    QTest::newRow("a pan that the touchpad holds") << LockedIn::HeldPan;
+    QTest::newRow("a window that waits") << LockedIn::Wait;
+}
+
+/// The first frame after the lock shows the lock screen on each output, and no scroll goes on after the unlock.
+void TestTouchpadGestures::aLockEndsTheScrollOfAStrip()
+{
+    QFETCH(const LockedIn, in);
+    StripScene scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/false)) {
+        QSKIP("Vulkan device unavailable in test environment");
+    }
+    QVERIFY(scene.start());
+    Compositor& comp = scene.comp;
+    MotionRuntime& motion = *scene.controller->motionRuntime();
+    const StripId strip{.output = scene.output};
+    const ViewId view = scene.views[1];
+    comp.setBackgroundColor({0.0f, 1.0f, 0.0f, 1.0f});
+    if (in == LockedIn::HeldPan) {
+        namespace TG = PhosphorEngine::TouchpadGestures;
+        auto* const settings = scene.controller->runtime()->settings();
+        settings->setGesturesEnabled(true);
+        settings->setGesturesAxisLockDeadzone(12.0);
+        settings->setGesturesBindings(
+            TG::bindingsToVariantList({{TG::PlacementMode::Scroll, TG::GestureType::Swipe, 3,
+                                        TG::GestureDirection::AlongAxis, TG::GestureAction::ScrollPanStrip}}));
+        QVERIFY(scene.rest());
+        comp.injectPointerSwipeBegin(1000, 3);
+        comp.injectPointerSwipeUpdate(1016, -60.0, 0.0);
+        comp.injectPointerSwipeUpdate(1032, -140.0, 0.0);
+        QVERIFY(motion.isStripInteractivePanning(strip));
+        scene.advance(0);
+    } else {
+        QVERIFY(scene.scroll());
+        scene.advance(60);
+        for (int i = 0; in == LockedIn::Wait && i < 120; ++i) {
+            scene.advance(16);
+        }
+        QCOMPARE(motion.hasActiveStripAnimations(), in == LockedIn::Scroll);
+    }
+    QVERIFY(comp.activeStripScroll(strip));
+    // A strip that the motion runtime does not know.
+    StripScrollState otherStrip;
+    otherStrip.active = true;
+    comp.setOutputStripScrollState(scene.other, otherStrip);
+
+    const auto presented = [&](std::uint32_t timeMs) {
+        const std::uint64_t before = scene.renderer.stats().outputsPresented;
+        (void)scene.renderer.renderFrame(comp, timeMs, /*forceRenderAll=*/false);
+        return scene.renderer.stats().outputsPresented - before;
+    };
+    const auto isLockScreen = [&](OutputId output) {
+        QImage picture;
+        return scene.renderer.captureOutput(comp, output, picture) && picture.pixelColor(600, 790) == QColor(Qt::black);
+    };
+    QVERIFY(presented(2000) > 0);
+    QVERIFY(!isLockScreen(scene.output));
+    comp.setSessionLocked(true);
+    QVERIFY(!motion.hasActiveStripAnimations());
+    QVERIFY(!motion.isStripInteractivePanning(strip));
+    QCOMPARE(motion.stripOffset(strip), 0.0);
+    QCOMPARE(presented(2016), std::uint64_t{2});
+    QVERIFY(isLockScreen(scene.output));
+    QVERIFY(isLockScreen(scene.other));
+    comp.injectPointerSwipeUpdate(2020, -80.0, 0.0);
+    QCOMPARE(motion.stripOffset(strip), 0.0);
+
+    // A layout can also scroll the strip while the session is locked.
+    QVERIFY(motion.applyStripBatchDelta(strip, 200.0, false, RectI{0, 0, 1200, 800}));
+    scene.advance(16);
+    QVERIFY(motion.hasActiveStripAnimations());
+    QVERIFY(!comp.activeStripScroll(strip));
+    QVERIFY(!comp.activeStripScrollForOutput(scene.output));
+    comp.damageAllOutputs();
+    QCOMPARE(presented(2032), std::uint64_t{2});
+    for (int i = 0; i < 120; ++i) {
+        scene.advance(16);
+    }
+    QVERIFY(!motion.hasActiveStripAnimations());
+
+    comp.setSessionLocked(false);
+    scene.advance(0);
+    QCOMPARE(motion.stripOffset(strip), 0.0);
+    QVERIFY(!comp.activeStripScrollForOutput(scene.other));
+    const bool isWaiting = comp.layoutTransactions().entryFor(view) != nullptr;
+    QCOMPARE(comp.activeStripScroll(strip) != nullptr, isStripWaiting(comp, strip));
+    if (isWaiting && comp.activeStripScroll(strip)) {
+        const RectI geometry = comp.views().hot(view)->geometry;
+        QCOMPARE(scene.drawnAt(view),
+                 std::optional(QPoint(geometry.x + comp.views().hot(view)->strip.left()[0], geometry.y)));
+    }
+    QVERIFY(presented(6000) > 0);
+    QVERIFY(!isLockScreen(scene.output));
+    QVERIFY(scene.rest());
 }
 
 void TestTouchpadGestures::scrollingContinuousPanAndAutotileDispatch()
