@@ -22,6 +22,7 @@
 #include <PhosphorControl/ApplicationController.h>
 #include <PhosphorIpc/IpcRouter.h>
 
+#include <QAccessible>
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
@@ -637,9 +638,8 @@ private Q_SLOTS:
         QTRY_VERIFY(screens.isQuestionShown());
         QTRY_VERIFY(card());
         // The question has the keyboard. Its ring shows only after the Tab key.
-        QTRY_COMPARE(host.window->activeFocusItem(),
-                     PageHost::findQuickItem(card(), QStringLiteral("keepSettingsKeys")));
-        QVERIFY(!card()->hasActiveFocus());
+        QTRY_VERIFY(card()->hasActiveFocus());
+        QVERIFY(!card()->property("visualFocus").toBool());
         QVERIFY(card()->property("text").toString().startsWith(QLatin1String("The old resolution comes back in ")));
         // Enter does not keep a picture that the user perhaps does not see.
         QTest::keyClick(host.window.get(), Qt::Key_Return);
@@ -655,8 +655,17 @@ private Q_SLOTS:
         QTRY_VERIFY(screens.isQuestionShown());
         QQuickItem* const keep = PageHost::findQuickItem(card(), QStringLiteral("accept"));
         QVERIFY(keep);
-        QTRY_COMPARE(host.window->activeFocusItem(),
-                     PageHost::findQuickItem(card(), QStringLiteral("keepSettingsKeys")));
+        QTRY_VERIFY(card()->hasActiveFocus());
+        // The time on the screen goes down. A screen reader does not read it again each second.
+        const auto spoken = [&card] {
+            QAccessibleInterface* const accessible = QAccessible::queryAccessibleInterface(card());
+            return accessible ? accessible->text(QAccessible::Description) : QString();
+        };
+        const QString shownFirst = card()->property("text").toString();
+        const QString spokenFirst = spoken();
+        QVERIFY(spokenFirst.startsWith(QLatin1String("The old resolution comes back in ")));
+        QTRY_VERIFY(card()->property("text").toString() != shownFirst);
+        QCOMPARE(spoken(), spokenFirst);
         QTest::keyClick(host.window.get(), Qt::Key_Tab);
         QTRY_VERIFY(keep->property("visualFocus").toBool());
         QVERIFY(QMetaObject::invokeMethod(keep, "clicked"));
