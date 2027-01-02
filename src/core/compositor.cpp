@@ -14229,7 +14229,8 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
 }
 
 bool Compositor::setViewGeometryImpl(ViewId viewId, const RectI& geometry, bool interactive, bool forceConfigure,
-                                     bool skipAnimation, OutputId layoutOutput, bool* outputStateNotified)
+                                     bool skipAnimation, OutputId layoutOutput, bool* outputStateNotified,
+                                     const std::array<std::int32_t, 2>& shownBy)
 {
     ViewHot* const vh = m_views.hot(viewId);
     if (!vh || geometry.width <= 0 || geometry.height <= 0) {
@@ -14246,10 +14247,20 @@ bool Compositor::setViewGeometryImpl(ViewId viewId, const RectI& geometry, bool 
     const bool inState = isViewMaximized(viewId) || isViewFullscreen(viewId);
     vh->geometryIsState = inState && (!isBeforeInitialConfigure(*vh) || vh->geometryIsState);
 
+    const OutputHot* const layoutOh = m_outputs.hot(layoutOutput);
+    OutputId nextOutput = vh->output;
+    if (vh->surface.isValid()) {
+        const OutputId ofGeometry = layoutOh && layoutOh->enabled ? layoutOutput : outputForFrame(geometry);
+        nextOutput = ofGeometry.isValid() ? ofGeometry : nextOutput;
+    }
+    // A tile stays in its strip, which can move. Before the animation, because that one starts from the new place.
+    const bool staysInStrip = !vh->floating && vh->strip.id.output == nextOutput;
+    setStripPlace(viewId, vh->strip.after(staysInStrip ? vh->strip.id : StripId{}, vh->strip.scrolled));
+
     if (skipAnimation && oldGeom != geometry) {
         cancelLayoutCrossfade(viewId);
     } else if (!interactive && !skipAnimation && !oldGeom.isEmpty() && oldGeom != geometry) {
-        startLayoutCrossfadeIfEligible(viewId, oldGeom, geometry);
+        startLayoutCrossfadeIfEligible(viewId, oldGeom, geometry, shownBy);
     }
     if (!interactive) {
         setMorphTargetSize(viewId, geometry, /*followsResize=*/false);
@@ -14273,11 +14284,7 @@ bool Compositor::setViewGeometryImpl(ViewId viewId, const RectI& geometry, bool 
     const OutputId prevOutput = vh->output;
     bool wsChanged = false;
     if (vh->surface.isValid()) {
-        const OutputHot* const layoutOh = m_outputs.hot(layoutOutput);
-        const OutputId nextOutput = layoutOh && layoutOh->enabled ? layoutOutput : outputForFrame(geometry);
-        if (nextOutput.isValid()) {
-            vh->output = nextOutput;
-        }
+        vh->output = nextOutput;
         wsChanged = reconcileViewOutputWorkspaces(viewId, prevOutput);
     }
     if (!oldGeom.isEmpty()) {
@@ -16968,6 +16975,19 @@ void Compositor::updateXwaylandViewGeometryFromClient(ViewId viewId, const RectI
         return;
     }
     const RectI oldGeom = vh->geometry;
+    const auto isAt = [&geometry](const RectI& other) {
+        return geometry.x == other.x && geometry.y == other.y;
+    };
+    if (const LayoutTransactionEntry* const waiting = m_layoutTransactions.entryFor(viewId);
+        waiting && geometry != oldGeom) {
+        if (geometry == waiting->targetGeometry || (isAt(waiting->targetGeometry) && !isAt(oldGeom))) {
+            // The X server gives the window its target before the other windows of the layout have theirs.
+            takeStripPlace(*waiting);
+        } else if (!isAt(oldGeom)) {
+            // The client chose this place, and no strip has it.
+            setStripPlace(viewId, vh->strip.after(StripId{}, vh->strip.scrolled));
+        }
+    }
     takeXwaylandTabSize(viewId, geometry);
     vh->geometry = geometry;
     vh->pendingGeometry = geometry;
@@ -17868,9 +17888,15 @@ bool Compositor::releaseViewFromLayoutTransaction(ViewId viewId, const RectI& ge
         entry && entry->isXwayland && entry->lockedCommit.isValid()) {
         cropViewUntilLayoutCompletes(viewId);
     }
+    // The picture of a scrolled strip shows the view away from its geometry, and the view departs from there. The view
+    // can have its new output already.
+    const ViewHot* const waiting = m_views.hot(viewId);
+    const std::array<std::int32_t, 2> shownBy =
+        waitingShift(viewId, waiting ? waiting->strip.id.output : OutputId{}).value_or(std::array<std::int32_t, 2>{});
     m_layoutTransactions.removeView(*this, viewId);
-    const bool changed = setViewGeometry(viewId, geometry, /*interactive=*/false, /*forceConfigure=*/true,
-                                         /*skipAnimation=*/false, layoutOutput);
+    const bool changed =
+        setViewGeometryImpl(viewId, geometry, /*interactive=*/false, /*forceConfigure=*/true,
+                            /*skipAnimation=*/false, layoutOutput, /*outputStateNotified=*/nullptr, shownBy);
     // Observers of the geometry can change the view slots, so the view is read again. The crop
     // clips to the new geometry, or ends when the committed content fits it.
     if (ViewHot* const vh = m_views.hot(viewId)) {
@@ -18734,6 +18760,7 @@ void Compositor::updateInteractiveGrabMotion(double globalX, double globalY)
             // The client can still draw its old size. The move keeps the size that it was asked for.
             const RectI requested = requestedGeometry(m_interactiveGrab.view);
             vh->geometry = moved;
+            setStripPlace(m_interactiveGrab.view, vh->strip.after(StripId{}, vh->strip.scrolled));
             vh->pendingGeometry = RectI{moved.x, moved.y, requested.width, requested.height};
             if (vh->tabGroup.isValid()) {
                 if (TabGroupHot* const tgh = m_tabGroups.hot(vh->tabGroup);

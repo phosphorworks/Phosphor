@@ -501,6 +501,7 @@ bool MotionRuntime::applyStripBatchDelta(const StripId& strip, double deltaPx, b
         if (entry.animatedView.retarget(entry.committedView, PhosphorAnimation::RetargetPolicy::PreserveVelocity)) {
             entry.fading = false;
             clock.requestFrame();
+            showLeg(strip, entry);
             return true;
         }
         // retarget() returned false because animatedView is already at committedView
@@ -527,13 +528,28 @@ bool MotionRuntime::applyStripBatchDelta(const StripId& strip, double deltaPx, b
     }
     if (!entry.animatedView.start(prevCommitted - panResidual, entry.committedView, std::move(spec))) {
         entry.liveLeg = false;
+        hideStrip(strip, entry);
         return false;
     }
     (void)entry.animatedView.advance();
     entry.liveLeg = entry.animatedView.isAnimating();
     entry.fading = false;
     clock.requestFrame();
+    showLeg(strip, entry);
     return entry.liveLeg;
+}
+
+void MotionRuntime::showLeg(const StripId& strip, StripEntry& entry)
+{
+    if (!m_compositor) {
+        return;
+    }
+    if (entry.liveLeg) {
+        showStrip(*m_compositor, strip, entry, entry.committedView - entry.animatedView.value(),
+                  entry.sampler.smoothedVelocity);
+    } else {
+        hideStrip(strip, entry);
+    }
 }
 
 void MotionRuntime::applyStripImmediateDelta(const StripId& strip, double deltaPx, bool verticalAxis,
@@ -743,6 +759,7 @@ void MotionRuntime::showStrip(Compositor& compositor, const StripId& strip, Stri
             .active = true,
         });
     entry.pushedToCompositor = true;
+    entry.isShownAtRest = offsetPx == 0.0 && velocityPx == 0.0;
 }
 
 void MotionRuntime::hideStrip(const StripId& strip, StripEntry& entry)
@@ -758,8 +775,22 @@ bool MotionRuntime::advanceStripAnimations(Compositor& compositor, std::uint64_t
     const std::int64_t nowMs = static_cast<std::int64_t>(nowNs / 1'000'000ULL);
     bool anyActive = false;
 
+    const std::vector<StripId> waiting = compositor.layoutTransactions().waitingStrips(compositor);
+    for (const StripId& strip : waiting) {
+        // The workspace of the strip went away and came back before the clients answered.
+        if (const auto [known, isNew] = m_stripEntries.try_emplace(strip); isNew) {
+            const std::vector<OverviewStripPlace> places = compositor.stripPlacesOn(strip.output);
+            const auto place = std::ranges::find(places, strip.part, &OverviewStripPlace::part);
+            const RectI workArea = compositor.outputs().hot(strip.output)->workArea();
+            StripEntry& entry = known->second;
+            entry.partLogical = place == places.end() ? RectI{} : place->area;
+            entry.workAreaLogical = entry.partLogical.isEmpty() ? workArea : workArea.intersected(entry.partLogical);
+        }
+    }
+
     for (auto& [strip, entry] : m_stripEntries) {
-        if (!entry.interactivePan && !entry.liveLeg && !entry.fading && !entry.pushedToCompositor) {
+        const bool isScrollWaiting = std::ranges::contains(waiting, strip);
+        if (!entry.interactivePan && !entry.liveLeg && !entry.fading && !entry.pushedToCompositor && !isScrollWaiting) {
             continue;
         }
         if (entry.interactivePan) {
@@ -799,6 +830,15 @@ bool MotionRuntime::advanceStripAnimations(Compositor& compositor, std::uint64_t
                 }
             }
             entry.fading = false;
+        }
+
+        // A window that waits for its client is still at its old place. Only the picture of the strip shows it at the
+        // new one, so that picture stays until the layout has the window there. It does not change, so it is set once.
+        if (isScrollWaiting) {
+            if (!entry.pushedToCompositor || !entry.isShownAtRest) {
+                showStrip(compositor, strip, entry, 0.0, 0.0);
+            }
+            continue;
         }
 
         if (entry.pushedToCompositor) {

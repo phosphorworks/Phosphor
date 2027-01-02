@@ -28,10 +28,13 @@ void LayoutTransactionManager::endEntry(Compositor& compositor, const LayoutTran
     if (entry.isXwayland && entry.xwaylandSyncSerial != 0 && !entry.xwaylandSyncAcked) {
         compositor.endXwaylandTransactionConfigure(entry.view, entry.xwaylandSyncSerial);
     }
-    if (!keepPending) {
-        if (ViewHot* const vh = compositor.views().hot(entry.view)) {
-            vh->pendingGeometry = vh->geometry;
-        }
+    ViewHot* const vh = compositor.views().hot(entry.view);
+    if (vh && !keepPending) {
+        vh->pendingGeometry = vh->geometry;
+    }
+    // The picture of the strip had the view away from its place.
+    if (vh && vh->strip.left() != std::array<std::int32_t, 2>{}) {
+        compositor.damageAllOutputs();
     }
 }
 
@@ -73,6 +76,21 @@ bool LayoutTransactionManager::hasTransactionOn(OutputId output) const noexcept
                                return entry.output == output && !entry.isOutOfView;
                            });
     });
+}
+
+std::vector<StripId> LayoutTransactionManager::waitingStrips(const Compositor& compositor) const
+{
+    std::vector<StripId> strips;
+    for (const Transaction& transaction : m_transactions) {
+        for (const LayoutTransactionEntry& entry : transaction.entries) {
+            const ViewHot* const vh = compositor.views().hot(entry.view);
+            if (vh && compositor.outputs().hot(vh->strip.id.output) && vh->strip.left() != std::array<std::int32_t, 2>{}
+                && !std::ranges::contains(strips, vh->strip.id) && !isOutOfView(compositor, entry.view)) {
+                strips.push_back(vh->strip.id);
+            }
+        }
+    }
+    return strips;
 }
 
 OutputId LayoutTransactionManager::outputOf(const Compositor& compositor,
@@ -240,6 +258,10 @@ std::optional<LayoutTransactionEntry> LayoutTransactionManager::openEntry(Compos
     entry.isResizeStep = target.resizing;
     entry.placeFrame = target.placeFrame;
     entry.output = outputOf(compositor, target);
+    if (target.isInStrip) {
+        entry.strip = {.output = entry.output, .part = target.part};
+    }
+    entry.scrolled = vh->strip.scrolled;
     entry.isOutOfView = isOutOfView(compositor, target.view);
 
     const ViewSizeHints effectiveHints = compositor.effectiveViewSizeHints(target.view);
@@ -314,7 +336,7 @@ std::uint64_t LayoutTransactionManager::beginTransaction(Compositor& compositor,
     transaction.entries.reserve(deduped.size());
 
     for (const LayoutTransactionTarget& target : deduped) {
-        if (const std::optional<LayoutTransactionEntry> entry = openEntry(compositor, target)) {
+        if (std::optional<LayoutTransactionEntry> entry = openEntry(compositor, target)) {
             transaction.entries.push_back(*entry);
         }
     }
@@ -435,13 +457,15 @@ bool LayoutTransactionManager::replaceTarget(Compositor& compositor, const Layou
                 continue;
             }
             const bool unlocked = cancelEntry(compositor, entry, /*getsTarget=*/true);
-            const std::optional<LayoutTransactionEntry> next = openEntry(compositor, target);
+            std::optional<LayoutTransactionEntry> next = openEntry(compositor, target);
             if (!next) {
                 if (unlocked) {
                     compositor.drainUnlockedCommits();
                 }
                 return false;
             }
+            next->strip = entry.strip;
+            next->scrolled = entry.scrolled;
             entry = *next;
             transaction.deadlineNs = std::max(transaction.deadlineNs, deadlineFrom(nowNs, transaction.timeoutNs));
             if (unlocked) {
@@ -491,6 +515,8 @@ void LayoutTransactionManager::applyEntry(Compositor& compositor, LayoutTransact
     }
     const bool cropLateClient = timedOut && (!entry.committed || stillExternallyLocked);
     compositor.setMorphTargetSize(entry.view, entry.targetGeometry, entry.isResizeStep);
+    // Before the observers of the new geometry, because they can give the view another one.
+    compositor.takeStripPlace(entry);
     compositor.applyTransactionViewGeometry(entry.view, entry.targetGeometry, cropLateClient, entry.configureSerial,
                                             entry.placeFrame, entry.output);
     endEntry(compositor, entry, /*keepPending=*/true);

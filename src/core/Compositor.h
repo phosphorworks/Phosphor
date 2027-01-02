@@ -1006,6 +1006,7 @@ struct ViewHot
     TabSize tabHeight;
     RectI geometry;
     RectI pendingGeometry;
+    StripPlace strip; ///< Set it with Compositor::setStripPlace() once the view is mapped.
     RectI preMaximizedGeometry;
     RectI preFullscreenGeometry;
     RectI ssdBounds;
@@ -3429,8 +3430,10 @@ public:
                               std::uint32_t durationMs);
     void startViewFocusAnimation(ViewId viewId, std::uint32_t durationMs = 0);
     /// Start a geometry morph transition with explicit kind (LayoutSwitch / PlaceIn / PlaceOut).
+    /// @p shownBy is how far from @p oldGeom the picture of a strip shows the view.
     void startGeometryMorph(ViewId viewId, const RectI& oldGeom, const RectI& newGeom,
-                            LayoutCrossfadeKind kind = LayoutCrossfadeKind::LayoutSwitch);
+                            LayoutCrossfadeKind kind = LayoutCrossfadeKind::LayoutSwitch,
+                            const std::array<std::int32_t, 2>& shownBy = {});
     /// Start a held interactive move animation state (wobble / phosphor-vortex).
     void beginHeldMove(ViewId viewId, double pointerX, double pointerY);
     void updateHeldMove(ViewId viewId, const RectI& newGeom, double pointerX, double pointerY);
@@ -3532,9 +3535,17 @@ public:
     void endXwaylandTransactionConfigure(ViewId viewId, std::uint64_t syncSerial);
     void onXwaylandSyncAcked(ViewId viewId, std::uint64_t syncSerial);
 
-    /// The layout of @p strip scrolls by @p x and @p y, and the picture of the strip starts where the strip was. The
-    /// morphs of its windows move with it. Call this before the windows get their new places.
-    void scrollMorphs(const StripId& strip, std::int32_t x, std::int32_t y);
+    /// The layout of @p strip scrolls by @p x and @p y, and the picture of the strip starts where the strip was. Each
+    /// window of the strip stays where it is shown until it gets a new geometry. Call this before the windows get their
+    /// targets.
+    void scrollStrip(const StripId& strip, std::int32_t x, std::int32_t y);
+    /// The geometry of a view has a new place in a strip, or none. The morph of the view goes on from where it was.
+    void setStripPlace(ViewId viewId, const StripPlace& place);
+    /// The view of @p entry gets its target, with the scroll that the target has.
+    void takeStripPlace(const LayoutTransactionEntry& entry);
+    /// The places that the strips of @p output have for their windows.
+    [[nodiscard]] std::vector<OverviewStripPlace> stripPlacesOn(OutputId output) const;
+    [[nodiscard]] bool isOutOfView(const RectI& frame) const noexcept;
 
     /// Tells the morph of @p viewId the size of @p target, which the view gets now. The client can commit its old size
     /// before the next frame. With @p followsResize, the morph takes each new target at once.
@@ -4177,7 +4188,8 @@ private:
     void endCropIfContentFits(ViewHot& vh);
     void dispatchInteractiveResizeGeometry(const RectI& geometry);
     [[nodiscard]] bool isSurfaceAboveViewDecoration(SurfaceId hitSurf, ViewId hitView, ViewId decView) const noexcept;
-    void startLayoutCrossfadeIfEligible(ViewId viewId, const RectI& oldGeom, const RectI& newGeom);
+    void startLayoutCrossfadeIfEligible(ViewId viewId, const RectI& oldGeom, const RectI& newGeom,
+                                        const std::array<std::int32_t, 2>& shownBy);
     void beginWobblyGrabIfEnabled(ViewId viewId, double pointerX, double pointerY);
     void updateWobblyTargetIfActive(ViewId viewId);
     void endWobblyGrabIfActive(ViewId viewId);
@@ -4577,11 +4589,23 @@ private:
     /// Moves the target of a morph to the geometry that its view has now: something else placed the window, or the
     /// client rounded its size. What is shown goes on without a jump.
     void followMorphTarget(LayoutCrossfadeState& cf, const ViewHot& vh);
-    /// The places that the strips of @p output have for their windows.
-    [[nodiscard]] std::vector<OverviewStripPlace> stripPlacesOn(OutputId output) const;
-    [[nodiscard]] bool isOutOfView(const RectI& frame) const noexcept;
     /// How far @p frame of @p viewId is from its place in a strip on @p output, when the layout keeps it out of view.
-    [[nodiscard]] std::array<std::int32_t, 2> parkedOffset(ViewId viewId, OutputId output, const RectI& frame) const;
+    /// Zero in view. Nothing when the view is out of view and no strip that shows has a place for it.
+    [[nodiscard]] std::optional<std::array<std::int32_t, 2>> parkedOffset(ViewId viewId, OutputId output,
+                                                                          const RectI& frame) const;
+    /// How far a view that waits for its client is from its place in a desktop at rest on @p output. Nothing for a view
+    /// that is at its geometry.
+    [[nodiscard]] std::optional<std::array<std::int32_t, 2>> restShift(ViewId viewId, OutputId output) const noexcept;
+    /// appendWindowDraws() for the picture of a moving desktop whose strips are at rest.
+    void appendWindowAtRest(const OutputHot& oh, double scale, ViewId viewId, std::pmr::vector<DrawListEntry>& scratch,
+                            OffscreenPassPlan& pass) const;
+    /// How far the picture of its strip shows @p vh from its geometry.
+    [[nodiscard]] std::array<std::int32_t, 2> stripShift(ViewId viewId, const ViewHot& vh) const noexcept;
+    /// restShift() in the picture of a strip that moves.
+    [[nodiscard]] std::optional<std::array<std::int32_t, 2>> waitingShift(ViewId viewId,
+                                                                          OutputId output) const noexcept;
+    /// A view that does not wait has all of the scroll, and a window that floats in place is in no strip.
+    void settleStripPlaces();
     /// Steps the glide of the target of @p cf.
     void stepMorphGlide(LayoutCrossfadeState& cf, std::uint64_t nowNs) noexcept;
     /// The client of @p viewId did not acknowledge the size yet that it has to have.
@@ -4722,7 +4746,8 @@ private:
     /// setViewGeometry() for a view that moves to another output. An open layout of the old output lets the view go.
     bool setGeometryOnNewOutput(ViewId viewId, const RectI& geometry);
     bool setViewGeometryImpl(ViewId viewId, const RectI& geometry, bool interactive, bool forceConfigure,
-                             bool skipAnimation, OutputId layoutOutput, bool* outputStateNotified = nullptr);
+                             bool skipAnimation, OutputId layoutOutput, bool* outputStateNotified = nullptr,
+                             const std::array<std::int32_t, 2>& shownBy = {});
     /// Moves a view, and the places that its states go back to, from an output that is gone to the output it has now.
     /// A place that another output shows stays, unless @p onlyNewOutput.
     void bringViewFromRemovedOutput(ViewId viewId, const RectI& removedGeometry, bool onlyNewOutput);

@@ -1654,7 +1654,7 @@ void PlacementController::connectRuntimeSignals()
                         continue;
                     }
                     m_skippedTiles.remove(holder.raw);
-                    targets.push_back(layoutTarget(vid, frame, tile.screenId, /*resizing=*/false));
+                    targets.push_back(tileTarget(vid, frame, tile.screenId));
                 }
                 if (!m_activeResizeSession.has_value()) {
                     takeSkippedTiles(targets);
@@ -1684,17 +1684,20 @@ void PlacementController::connectRuntimeSignals()
                         // The overview has its own scroll position. Without this, the strip would
                         // still move when the overview is closed.
                         const WorkspaceStreamMode shown = m_compositor->workspaceStream().mode;
-                        if (req.viewImmediate || shown == WorkspaceStreamMode::Overview
-                            || !m_compositor->effectsConfig().animationsEnabled) {
+                        const bool isAnimated = !req.viewImmediate && m_compositor->effectsConfig().animationsEnabled;
+                        const std::array<std::int32_t, 2> scrolled{vertical ? 0 : -req.viewDelta,
+                                                                   vertical ? -req.viewDelta : 0};
+                        if (!isAnimated || shown == WorkspaceStreamMode::Overview) {
                             m_motionRuntime->applyStripImmediateDelta(strip, static_cast<double>(req.viewDelta),
                                                                       vertical, workArea, part);
                         } else {
-                            // When the strip is back where it started, it stands still at once. The morphs move then
-                            // too.
                             (void)m_motionRuntime->applyStripBatchDelta(strip, static_cast<double>(req.viewDelta),
                                                                         vertical, workArea, part);
-                            m_compositor->scrollMorphs(strip, vertical ? 0 : -req.viewDelta,
-                                                       vertical ? -req.viewDelta : 0);
+                        }
+                        // The overview keeps its windows in place too. A strip that is back where it started stands
+                        // still at once, and its windows are not there yet all the same.
+                        if (isAnimated) {
+                            m_compositor->scrollStrip(strip, scrolled[0], scrolled[1]);
                         }
                     }
                 }
@@ -4633,8 +4636,11 @@ void PlacementController::applyHiddenTiles(const PhosphorProtocol::TileRequestLi
         }
         // A state that the strip does not know yet comes to it when the workspace shows.
         (void)takeMaximizeOfStrip(shown, request.screenId, request.maximizedToEdges);
-        targets.push_back(layoutTarget(named, RectI{request.x, request.y, request.width, request.height},
-                                       request.screenId, /*resizing=*/false));
+        LayoutTransactionTarget target =
+            layoutTarget(named, RectI{request.x, request.y, request.width, request.height}, request.screenId,
+                         /*resizing=*/false);
+        target.isInStrip = cachedLayoutMode(vh->workspace, request.screenId) == WorkspaceLayoutMode::Scroll;
+        targets.push_back(target);
     }
     if (!targets.empty()) {
         recordEngineMoveTargets(targets);
@@ -5059,7 +5065,27 @@ LayoutTransactionTarget PlacementController::layoutTarget(ViewId id, RectI frame
         .resizing = resizing,
         .placeFrame = placeFrame,
         .output = outputIdForScreenId(screenId),
+        .part = stripOf({}, screenId).part,
     };
+}
+
+LayoutTransactionTarget PlacementController::tileTarget(ViewId id, const RectI& frame, const QString& screenId)
+{
+    LayoutTransactionTarget target = layoutTarget(id, frame, screenId, /*resizing=*/false);
+    target.isInStrip = m_tilingHandler && m_tilingHandler->isScrollingScreen(screenId);
+    return target;
+}
+
+LayoutTransactionTarget PlacementController::resizeTarget(ViewId id, const RectI& frame, OutputId output, bool resizing)
+{
+    LayoutTransactionTarget target = layoutTarget(id, frame, screenIdAtRect(frame), resizing);
+    if (output.isValid()) {
+        target.output = output;
+    }
+    const QString screenId = engineScreenForView(id);
+    target.part = stripOf({}, screenId).part;
+    target.isInStrip = m_tilingHandler && m_tilingHandler->isScrollingScreen(screenId);
+    return target;
 }
 
 void PlacementController::takeSkippedTiles(std::vector<LayoutTransactionTarget>& targets)
@@ -5088,7 +5114,7 @@ void PlacementController::takeSkippedTiles(std::vector<LayoutTransactionTarget>&
             continue;
         }
         // The held tile is newer than another target of the view, and the last target applies.
-        targets.push_back(layoutTarget(shown, it->frame, it->screenId, /*resizing=*/false));
+        targets.push_back(tileTarget(shown, it->frame, it->screenId));
     }
 }
 
@@ -5109,11 +5135,7 @@ std::uint64_t PlacementController::applyAtomicLayout(const QVector<PhosphorEngin
             continue;
         }
         const RectI frame{entry.geometry.x(), entry.geometry.y(), entry.geometry.width(), entry.geometry.height()};
-        LayoutTransactionTarget target = layoutTarget(vid, frame, screenIdAtRect(frame), resizing);
-        if (output.isValid()) {
-            target.output = output;
-        }
-        targets.push_back(target);
+        targets.push_back(resizeTarget(vid, frame, output, resizing));
     }
     if (!resizing) {
         takeSkippedTiles(targets);
@@ -8053,9 +8075,8 @@ void PlacementController::restoreLayoutBeforeResize(const QVector<PreResizeView>
         if (frame.isEmpty()) {
             continue;
         }
-        LayoutTransactionTarget target = layoutTarget(pre.view, frame, screenIdAtRect(frame), /*resizing=*/false);
+        LayoutTransactionTarget target = resizeTarget(pre.view, frame, output, /*resizing=*/false);
         target.placeFrame = pre.placeFrame;
-        target.output = output;
         targets.push_back(target);
     }
     takeSkippedTiles(targets);

@@ -44,6 +44,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <ranges>
 #include <vector>
@@ -1010,6 +1011,7 @@ struct AnimatedWindow
     void putInStrip(const OverviewStripPlace& at)
     {
         stripPlace = at;
+        scene.comp.setStripPlace(view, {.id = {.output = scene.out, .part = at.part}});
         scene.comp.setPlacementObserver(PlacementObserver{
             .userData = &stripPlace,
             .stripPlaces =
@@ -1029,8 +1031,13 @@ struct AnimatedWindow
         if (!scene.motion.applyStripBatchDelta(strip, -dx, /*verticalAxis=*/false, area, part)) {
             return false;
         }
-        comp.scrollMorphs(strip, dx, 0);
+        comp.scrollStrip(strip, dx, 0);
         comp.setMorphTargetSize(view, place, /*followsResize=*/false);
+        LayoutTransactionEntry entry;
+        entry.view = view;
+        entry.strip = strip;
+        entry.scrolled = comp.views().hot(view)->strip.scrolled;
+        comp.takeStripPlace(entry);
         comp.applyTransactionViewGeometry(view, place, /*cropLateClient=*/false);
         return true;
     }
@@ -1254,8 +1261,9 @@ class Phase12AnimationPacksTest : public QObject
 {
     Q_OBJECT
 
-private Q_SLOTS:
-    void aWindowKeepsItsAnimationOnAMovingDesktop_data()
+private:
+    /// The rows of aWindowKeepsItsAnimation() for the ways in @p moves that a desktop moves.
+    static void addAnimationRows(std::initializer_list<DesktopMove> moves)
     {
         QTest::addColumn<QString>("animation");
         QTest::addColumn<WindowLook>("look");
@@ -1263,8 +1271,11 @@ private Q_SLOTS:
         QTest::addColumn<bool>("isHdr");
         QTest::addColumn<DesktopMove>("move");
         QTest::addColumn<AnimationCase>("with");
-        const auto add = [](const char* animation, WindowLook look, bool isFloating, bool isHdr, DesktopMove move,
-                            const AnimationCase& with = {}, const char* detail = "") {
+        const auto add = [moves](const char* animation, WindowLook look, bool isFloating, bool isHdr, DesktopMove move,
+                                 const AnimationCase& with = {}, const char* detail = "") {
+            if (!std::ranges::contains(moves, move)) {
+                return;
+            }
             static constexpr std::array kMoves{"still",        "strip",           "scrolled strip", "parked strip",
                                                "parked twice", "returning strip", "switch",         "peek",
                                                "cube",         "3D overview"};
@@ -1355,7 +1366,7 @@ private Q_SLOTS:
     }
 
     /// The same moment of an animation looks the same on a desktop that moves and on one that stands still.
-    void aWindowKeepsItsAnimationOnAMovingDesktop()
+    static void aWindowKeepsItsAnimation()
     {
         QFETCH(const QString, animation);
         QFETCH(const WindowLook, look);
@@ -1384,6 +1395,39 @@ private Q_SLOTS:
             desktops[1].picture.save(base + QStringLiteral("-moving.png"));
         }
         QVERIFY2(difference.isEmpty(), difference.constData());
+    }
+
+private Q_SLOTS:
+    // Three functions, because the entries of CTest run them side by side.
+    void aWindowKeepsItsAnimationOnAMovingStrip_data()
+    {
+        addAnimationRows({DesktopMove::Strip});
+    }
+
+    void aWindowKeepsItsAnimationOnAMovingStrip()
+    {
+        aWindowKeepsItsAnimation();
+    }
+
+    void aWindowKeepsItsAnimationWhenTheLayoutMovesIt_data()
+    {
+        addAnimationRows({DesktopMove::ScrolledStrip, DesktopMove::ParkedStrip, DesktopMove::ParkedTwice,
+                          DesktopMove::ReturningStrip});
+    }
+
+    void aWindowKeepsItsAnimationWhenTheLayoutMovesIt()
+    {
+        aWindowKeepsItsAnimation();
+    }
+
+    void aWindowKeepsItsAnimationOnAMovingDesktop_data()
+    {
+        addAnimationRows({DesktopMove::Switch, DesktopMove::Peek, DesktopMove::Cube, DesktopMove::Overview3D});
+    }
+
+    void aWindowKeepsItsAnimationOnAMovingDesktop()
+    {
+        aWindowKeepsItsAnimation();
     }
 
     /// The stack of a column can be higher than the output. The strip then has no place to show the window at.

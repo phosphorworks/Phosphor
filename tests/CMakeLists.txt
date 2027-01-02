@@ -2058,17 +2058,18 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         -Wall -Wextra -Wpedantic -Wnon-virtual-dtor -Woverloaded-virtual -Werror=return-type
     )
 endif()
-add_test(NAME test_touchpad_gestures COMMAND test_touchpad_gestures)
-phosphor_configure_test_properties(test_touchpad_gestures)
-set_property(TEST test_touchpad_gestures APPEND PROPERTY ENVIRONMENT
-    "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_touchpad_gestures/config"
-    "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
-)
-set_property(TEST test_touchpad_gestures APPEND PROPERTY ENVIRONMENT_MODIFICATION
-    "QT_QPA_PLATFORMTHEME=unset:"
-    "QSG_RHI_BACKEND=unset:"
-    "XDG_SESSION_ID=unset:"
-)
+phosphor_add_split_test(test_touchpad_gestures 3 "^    void [A-Za-z0-9]+\\(\\);$")
+foreach(entry 1 2 3 functions)
+    set_property(TEST test_touchpad_gestures.${entry} APPEND PROPERTY ENVIRONMENT
+        "XDG_CONFIG_DIRS=${CMAKE_BINARY_DIR}/test-xdg/test_touchpad_gestures.${entry}/config"
+        "PHOSPHOR_DISABLE_SHADER_DISK_CACHE=1"
+    )
+    set_property(TEST test_touchpad_gestures.${entry} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+        "QT_QPA_PLATFORMTHEME=unset:"
+        "QSG_RHI_BACKEND=unset:"
+        "XDG_SESSION_ID=unset:"
+    )
+endforeach()
 
 add_executable(test_native_overview
     test_native_overview.cpp
