@@ -14229,8 +14229,7 @@ bool Compositor::setViewGeometry(ViewId viewId, const RectI& geometry, bool inte
 }
 
 bool Compositor::setViewGeometryImpl(ViewId viewId, const RectI& geometry, bool interactive, bool forceConfigure,
-                                     bool skipAnimation, OutputId layoutOutput, bool* outputStateNotified,
-                                     const std::array<std::int32_t, 2>& shownBy)
+                                     bool skipAnimation, OutputId layoutOutput, bool* outputStateNotified)
 {
     ViewHot* const vh = m_views.hot(viewId);
     if (!vh || geometry.width <= 0 || geometry.height <= 0) {
@@ -14255,7 +14254,10 @@ bool Compositor::setViewGeometryImpl(ViewId viewId, const RectI& geometry, bool 
     }
     // A tile stays in its strip, which can move. Before the animation, because that one starts from the new place.
     const bool staysInStrip = !vh->floating && vh->strip.id.output == nextOutput;
+    const std::array<std::int32_t, 2> shownBefore = stripShift(viewId, *vh);
     setStripPlace(viewId, vh->strip.after(staysInStrip ? vh->strip.id : StripId{}, vh->strip.scrolled));
+    const std::array<std::int32_t, 2> shownAfter = stripShift(viewId, *vh);
+    const std::array<std::int32_t, 2> shownBy{shownBefore[0] - shownAfter[0], shownBefore[1] - shownAfter[1]};
 
     if (skipAnimation && oldGeom != geometry) {
         cancelLayoutCrossfade(viewId);
@@ -17888,15 +17890,9 @@ bool Compositor::releaseViewFromLayoutTransaction(ViewId viewId, const RectI& ge
         entry && entry->isXwayland && entry->lockedCommit.isValid()) {
         cropViewUntilLayoutCompletes(viewId);
     }
-    // The picture of a scrolled strip shows the view away from its geometry, and the view departs from there. The view
-    // can have its new output already.
-    const ViewHot* const waiting = m_views.hot(viewId);
-    const std::array<std::int32_t, 2> shownBy =
-        waitingShift(viewId, waiting ? waiting->strip.id.output : OutputId{}).value_or(std::array<std::int32_t, 2>{});
     m_layoutTransactions.removeView(*this, viewId);
-    const bool changed =
-        setViewGeometryImpl(viewId, geometry, /*interactive=*/false, /*forceConfigure=*/true,
-                            /*skipAnimation=*/false, layoutOutput, /*outputStateNotified=*/nullptr, shownBy);
+    const bool changed = setViewGeometryImpl(viewId, geometry, /*interactive=*/false, /*forceConfigure=*/true,
+                                             /*skipAnimation=*/false, layoutOutput, /*outputStateNotified=*/nullptr);
     // Observers of the geometry can change the view slots, so the view is read again. The crop
     // clips to the new geometry, or ends when the committed content fits it.
     if (ViewHot* const vh = m_views.hot(viewId)) {
