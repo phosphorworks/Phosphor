@@ -4,10 +4,12 @@
 #include "phosphorconfigstore.h"
 
 #include "jsonedit.h"
+#include "phosphormodulelogging.h"
 
 #include <config/ConfigKeys.h>
 
 #include <PhosphorConfig/JsonBackend.h>
+#include <PhosphorFsLoader/SettingsFile.h>
 
 #include <QCoreApplication>
 #include <QDir>
@@ -47,6 +49,31 @@ QString PhosphorConfigStore::configPath() const
     return m_backend ? m_backend->filePath() : QString();
 }
 
+QString PhosphorConfigStore::writeProblem(const QSaveFile& file, const QString& cannotWrite)
+{
+    const QString reason = file.errorString();
+    if (!reason.contains(file.fileName())) {
+        return reason;
+    }
+    qCWarning(lcPhosphorControlModule).noquote() << reason;
+    return cannotWrite;
+}
+
+QString PhosphorConfigStore::readProblem(const QString& reason) const
+{
+    if (m_backend->blankFile()) {
+        qCWarning(lcPhosphorControlModule).noquote() << m_backend->filePath() << "is empty";
+        return QCoreApplication::translate("phosphor", "The file of Phosphor is empty.");
+    }
+    qCWarning(lcPhosphorControlModule).noquote() << reason;
+    const auto settings = PhosphorFsLoader::readSettingsFile(m_backend->filePath());
+    if (!settings && settings.error().line > 0) {
+        return QCoreApplication::translate("phosphor", "Line %1 of the file of Phosphor is not correct.")
+            .arg(settings.error().line);
+    }
+    return QCoreApplication::translate("phosphor", "The file of Phosphor cannot be read.");
+}
+
 bool PhosphorConfigStore::readRoot(QJsonObject& outRoot, QString& errorOut) const
 {
     errorOut.clear();
@@ -54,14 +81,9 @@ bool PhosphorConfigStore::readRoot(QJsonObject& outRoot, QString& errorOut) cons
         errorOut = QCoreApplication::translate("phosphor", "Configuration backend is unavailable.");
         return false;
     }
-    QString reloadErr = m_backend->reload();
-    if (reloadErr.isEmpty() && m_backend->loadFailed() && m_backend->blankFile()) {
-        reloadErr = QCoreApplication::translate("phosphor", "%1 is empty").arg(m_backend->filePath());
-    }
-    if (!reloadErr.isEmpty() || m_backend->loadFailed()) {
-        errorOut = reloadErr.isEmpty()
-            ? QCoreApplication::translate("phosphor", "Could not read Phosphor configuration file.")
-            : QCoreApplication::translate("phosphor", "Could not read Phosphor configuration file: %1").arg(reloadErr);
+    const QString reason = m_backend->reload();
+    if (!reason.isEmpty() || m_backend->loadFailed()) {
+        errorOut = readProblem(reason);
         return false;
     }
     outRoot = m_backend->jsonRootSnapshot();
@@ -177,20 +199,21 @@ bool PhosphorConfigStore::replaceRootDirect(const QJsonObject& root, const QStri
         return false;
     }
     QSaveFile out(targetPath);
+    const auto problem = [&out] {
+        return writeProblem(out, QCoreApplication::translate("phosphor", "The file of Phosphor cannot be written."));
+    };
     if (!out.open(QIODevice::WriteOnly)) {
-        errorOut = out.errorString();
+        errorOut = problem();
         return false;
     }
     const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
     if (out.write(payload) != payload.size() || !out.commit()) {
-        errorOut = out.errorString();
+        errorOut = problem();
         return false;
     }
-    const QString reloadErr = m_backend->reload();
-    if (!reloadErr.isEmpty() || m_backend->loadFailed()) {
-        errorOut = reloadErr.isEmpty()
-            ? QCoreApplication::translate("phosphor", "Could not reload imported Phosphor configuration.")
-            : reloadErr;
+    const QString reason = m_backend->reload();
+    if (!reason.isEmpty() || m_backend->loadFailed()) {
+        errorOut = readProblem(reason);
         return false;
     }
     Q_EMIT fileWritten(sectionLabel);

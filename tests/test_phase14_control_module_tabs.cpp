@@ -1346,10 +1346,25 @@ private Q_SLOTS:
         QVERIFY(!configuration.exportConfigToFile(dir.filePath(QStringLiteral("none/copy.json"))));
         QVERIFY2(result().startsWith(QLatin1String("copy.json is not exported. ")), qPrintable(result()));
         QVERIFY(result().endsWith(QLatin1Char('.')));
+        QVERIFY2(!result().contains(dir.path()), qPrintable(result()));
+        // The file of Phosphor still has its mistake. Neither its path nor the text of the parser shows.
+        const QString copy = dir.filePath(QStringLiteral("copy.json"));
+        QVERIFY(!configuration.exportConfigToFile(copy));
+        QCOMPARE(result(), QStringLiteral("copy.json is not exported. Line 2 of the file of Phosphor is not correct."));
+        QVERIFY(!QFileInfo::exists(copy));
         QVERIFY(configuration.importConfigFromFile(good));
         QCOMPARE(item("configurationResult")->property("kind").toString(), QStringLiteral("success"));
         QVERIFY(configuration.configWatchReload());
         QTRY_VERIFY(!item("configurationMistake")->isVisible());
+        // Qt names the path of a target that is not a regular file. This also fails for the administrator.
+        const QString device = dir.filePath(QStringLiteral("null.json"));
+        QVERIFY(QFile::link(QStringLiteral("/dev/null"), device));
+        QVERIFY(!configuration.exportConfigToFile(device));
+        QCOMPARE(result(), QStringLiteral("null.json is not exported. The file cannot be written."));
+        QVERIFY(QFile::remove(path));
+        QVERIFY(QFile::link(QStringLiteral("/dev/null"), path));
+        QVERIFY(!configuration.importConfigFromFile(good));
+        QCOMPARE(result(), QStringLiteral("good.json is not imported. The file of Phosphor cannot be written."));
         QVERIFY(QMetaObject::invokeMethod(item("configurationResult"), "dismissed"));
         QTRY_VERIFY(!item("configurationResult")->isVisible());
         host.verifyNoWarnings();

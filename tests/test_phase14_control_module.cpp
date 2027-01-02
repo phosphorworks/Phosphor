@@ -2754,7 +2754,7 @@ private Q_SLOTS:
             fbCtrl.resetToDefaults();
             QVERIFY(!fbCtrl.isDirty());
         }
-        // A file that becomes empty stays, and the error names it.
+        // A file that becomes empty stays, and the error says it.
         {
             const QString path = dir.filePath(QStringLiteral("emptied.json"));
             const auto write = [&path](const QByteArray& text) {
@@ -2768,7 +2768,7 @@ private Q_SLOTS:
             QVERIFY(emptied.readRoot(root, err));
             QVERIFY(write(" \n"));
             QVERIFY(!emptied.writeSectionObject(QStringLiteral("gaps"), {{QStringLiteral("inner"), 4}}, err));
-            QCOMPARE(err, QStringLiteral("Could not read Phosphor configuration file: %1 is empty").arg(path));
+            QCOMPARE(err, QStringLiteral("The file of Phosphor is empty."));
             QCOMPARE(QFileInfo(path).size(), 2);
         }
         // The default placement in the file is a rule of the user too. A reset takes it out, and no other edit does.
