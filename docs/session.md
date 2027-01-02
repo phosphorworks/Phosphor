@@ -50,6 +50,18 @@ While the session is locked, only the lock surfaces get input. Phosphor still re
 same focus rules as in an unlocked session. A window that opens behind the lock screen and may take the focus gets it
 after the unlock. Until then, no window gets a key, the pointer or the activated state.
 
+A layer surface that had the keyboard before the lock, such as an open quick terminal, gets it back after the unlock. It
+must still show and take the keyboard. It does not get the keyboard back when a window took the focus during the lock,
+such as a window that opened. A window that only replaces one that closed or hid does not count. A fullscreen window on
+its output also keeps the keyboard, unless the surface is on the `overlay` layer or asks with `exclusive`.
+
+A layer surface can also ask for the keyboard with `exclusive` during the lock. The last one that asked comes before the
+surface that had the keyboard, also when it is `on_demand` by the unlock. Only a window that takes the focus after the
+surface gave up `exclusive` gets the keyboard instead.
+
+When you still hold a key at the unlock, such as Return of the password, no window and no layer surface gets a key event
+for it.
+
 ### When the lock client dies
 
 When the lock client dies, the session stays locked, also when it dies before the lock is complete. All outputs are

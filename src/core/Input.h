@@ -910,7 +910,8 @@ public:
     }
 
     static constexpr std::size_t MaxPressedKeys = 64;
-    static constexpr std::size_t MaxSuppressedKeys = 32;
+    /// An unlock suppresses each key that the user holds.
+    static constexpr std::size_t MaxSuppressedKeys = MaxPressedKeys;
     static constexpr std::size_t MaxPressedButtons = 16;
 
     /// Track pressed keycode. Returns true if state actually changed (deduplicates).

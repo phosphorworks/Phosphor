@@ -3,8 +3,78 @@
 
 #include "SessionLockClients.h"
 
+#include "virtual-keyboard-unstable-v1-client-protocol.h"
+
 using namespace Phosphor;
 using namespace Phosphor::LockTest;
+
+namespace {
+
+/// A virtual keyboard with the keymap of the compositor, as an on-screen keyboard has it.
+class VirtualKeyboard
+{
+public:
+    VirtualKeyboard() = default;
+    VirtualKeyboard(const VirtualKeyboard&) = delete;
+    VirtualKeyboard& operator=(const VirtualKeyboard&) = delete;
+
+    ~VirtualKeyboard()
+    {
+        if (m_keyboard) {
+            zwp_virtual_keyboard_v1_destroy(m_keyboard);
+        }
+        if (m_manager) {
+            zwp_virtual_keyboard_manager_v1_destroy(m_manager);
+        }
+        if (m_registry) {
+            wl_registry_destroy(m_registry);
+        }
+    }
+
+    bool connect(Compositor& comp)
+    {
+        if (!m_client.connect(comp)) {
+            return false;
+        }
+        m_registry = wl_display_get_registry(m_client.display);
+        static const wl_registry_listener kRegistry = {
+            .global =
+                [](void* d, wl_registry* reg, std::uint32_t name, const char* iface, std::uint32_t) {
+                    if (std::string_view(iface) == zwp_virtual_keyboard_manager_v1_interface.name) {
+                        static_cast<VirtualKeyboard*>(d)->m_manager = static_cast<zwp_virtual_keyboard_manager_v1*>(
+                            wl_registry_bind(reg, name, &zwp_virtual_keyboard_manager_v1_interface, 1));
+                    }
+                },
+            .global_remove = [](void*, wl_registry*, std::uint32_t) { },
+        };
+        wl_registry_add_listener(m_registry, &kRegistry, this);
+        m_client.pump(comp);
+        if (!m_manager) {
+            return false;
+        }
+        m_keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(m_manager, m_client.seat);
+        const XkbKeymapState& keymap = comp.input().keymap();
+        zwp_virtual_keyboard_v1_keymap(m_keyboard, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, keymap.keymapFd(),
+                                       keymap.keymapSize());
+        m_client.pump(comp);
+        return true;
+    }
+
+    void key(Compositor& comp, std::uint32_t code, bool pressed)
+    {
+        zwp_virtual_keyboard_v1_key(m_keyboard, 1, code,
+                                    pressed ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
+        m_client.pump(comp);
+    }
+
+private:
+    Client m_client;
+    wl_registry* m_registry = nullptr;
+    zwp_virtual_keyboard_manager_v1* m_manager = nullptr;
+    zwp_virtual_keyboard_v1* m_keyboard = nullptr;
+};
+
+} // namespace
 
 /// While the session is locked, the compositor records which window is active and tells no window about it. After the
 /// unlock, the active window gets the focus. The end of the overview has the same rule for a pointer that rests.
@@ -25,7 +95,484 @@ class TestFocusWhileLocked : public QObject
         return s.comp.input().focusConfig().policy == FocusPolicy::FollowMouse;
     }
 
+    /// Opens a panel of the client "new" that takes the keyboard on demand, at the top edge, and clicks on it.
+    static std::unique_ptr<Panel> openPanelWithKeyboard(Session& s)
+    {
+        auto panel = std::make_unique<Panel>(s.newClient);
+        s.pump();
+        panel->takeKeyboardOnDemand();
+        s.pump();
+        s.comp.injectPointerMotionAbsolute(1, 600.0, 20.0);
+        s.comp.injectPointerButton(2, BTN_LEFT, true);
+        s.comp.injectPointerButton(2, BTN_LEFT, false);
+        s.pump();
+        const bool hasKeyboard = s.newClient.events.contains(QStringLiteral("keyboard enter panel"));
+        s.clearLogs();
+        return hasKeyboard ? std::move(panel) : nullptr;
+    }
+
+    /// The name of the surface that gets a key now: "old", "new", "panel", "other" for a surface of @p other, or "".
+    static QString typedInto(Session& s, Client* other = nullptr)
+    {
+        const auto pumpAll = [&s, other] {
+            s.pump();
+            if (other) {
+                other->pump(s.comp);
+            }
+        };
+        pumpAll();
+        const QString press = QStringLiteral("key %1 1").arg(KEY_B);
+        const qsizetype oldCount = s.oldClient.events.count(press);
+        const qsizetype newCount = s.newClient.events.count(press);
+        const qsizetype otherCount = other ? other->events.count(press) : 0;
+        s.type(KEY_B);
+        pumpAll();
+        QStringList into;
+        if (s.oldClient.events.count(press) != oldCount) {
+            into.append(QStringLiteral("old"));
+        }
+        if (s.newClient.events.count(press) != newCount) {
+            into.append(s.comp.input().keyboardFocus() == s.surfaceOf(s.newView) ? QStringLiteral("new")
+                                                                                 : QStringLiteral("panel"));
+        }
+        if (other && other->events.count(press) != otherCount) {
+            into.append(QStringLiteral("other"));
+        }
+        return into.join(QLatin1Char('+'));
+    }
+
 private Q_SLOTS:
+    void testLayerGetsTheKeyboardBack_data()
+    {
+        QTest::addColumn<QString>("change");
+        QTest::addColumn<QString>("expected");
+        const auto row = [](const char* change, const char* expected) {
+            QTest::newRow(change) << QString::fromLatin1(change) << QString::fromLatin1(expected);
+        };
+        row("nothing", "panel");
+        row("changes its layer", "panel");
+        row("a window opens without the focus", "panel");
+        row("the active window closes", "panel");
+        row("the active window asks again", "panel");
+        row("a window takes the focus", "new");
+        row("takes no keyboard", "old");
+        row("takes none for a moment", "old");
+        row("hides", "old");
+        row("closes", "old");
+        row("an exclusive surface opens", "other");
+        row("a window is fullscreen", "old");
+    }
+
+    /// A panel on demand has the keyboard, and the session locks and unlocks.
+    void testLayerGetsTheKeyboardBack()
+    {
+        QFETCH(const QString, change);
+        QFETCH(const QString, expected);
+        Session s;
+        QVERIFY(s.init());
+        Client other;
+        QVERIFY(other.connect(s.comp));
+        std::unique_ptr<Panel> panel = openPanelWithKeyboard(s);
+        QVERIFY(panel);
+        std::unique_ptr<Panel> launcher;
+
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        s.pump();
+        QCOMPARE(s.newClient.events.count(QStringLiteral("keyboard leave panel")), 1);
+        s.clearLogs();
+        if (change == QLatin1String("changes its layer")) {
+            panel->setLayer(ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY);
+        } else if (change == QLatin1String("a window opens without the focus")) {
+            QVERIFY(s.openNew(false));
+        } else if (change == QLatin1String("the active window closes")) {
+            s.oldWindow->close();
+        } else if (change == QLatin1String("the active window asks again")) {
+            s.comp.focusView(s.oldView);
+        } else if (change == QLatin1String("a window takes the focus")) {
+            QVERIFY(s.openNew());
+        } else if (change == QLatin1String("takes no keyboard")) {
+            panel->setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+        } else if (change == QLatin1String("takes none for a moment")) {
+            panel->setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+            s.pump();
+            panel->takeKeyboardOnDemand();
+        } else if (change == QLatin1String("hides")) {
+            panel->hide();
+        } else if (change == QLatin1String("closes")) {
+            panel.reset();
+        } else if (change == QLatin1String("an exclusive surface opens")) {
+            launcher = std::make_unique<Panel>(other);
+            launcher->setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+            other.pump(s.comp);
+        } else if (change == QLatin1String("a window is fullscreen")) {
+            QVERIFY(s.comp.setViewFullscreen(s.oldView, true));
+        }
+        s.pump();
+        QCOMPARE(typedInto(s, &other), QString());
+        QVERIFY(s.newClient.events.filter(QStringLiteral("keyboard")).isEmpty());
+        QVERIFY(other.events.isEmpty());
+
+        lock.unlock(s.comp);
+        QCOMPARE(typedInto(s, &other), expected);
+        // Nothing else had the keyboard for a moment.
+        const QStringList enters =
+            (s.oldClient.events + s.newClient.events + other.events).filter(QStringLiteral("keyboard enter"));
+        QCOMPARE(enters.size(), 1);
+        s.comp.applyCommits();
+        QCOMPARE(typedInto(s, &other), expected);
+    }
+
+    void testLayerClaimsTheKeyboardWhileLocked_data()
+    {
+        QTest::addColumn<bool>("panelHadIt");
+        QTest::addColumn<bool>("opensBefore");
+        QTest::addColumn<QStringList>("steps");
+        QTest::addColumn<QString>("expected");
+        const auto row = [](const char* name, bool panelHadIt, bool opensBefore, const QStringList& steps,
+                            const char* expected) {
+            QTest::newRow(name) << panelHadIt << opensBefore << steps << QString::fromLatin1(expected);
+        };
+        const QString claim = QStringLiteral("claim");
+        const QString onDemand = QStringLiteral("on demand");
+        const QString window = QStringLiteral("window");
+        const QString closes = QStringLiteral("closes");
+        row("still claims", false, false, {claim}, "other");
+        row("on demand again", false, false, {claim, onDemand}, "other");
+        row("newer than the panel", true, false, {claim, onDemand}, "other");
+        row("closes", false, false, {claim, closes}, "old");
+        row("closes, the panel is next", true, false, {claim, closes}, "panel");
+        row("never claims", false, false, {}, "old");
+        row("a window is newer", false, false, {claim, onDemand, window}, "new");
+        row("a window during the claim", true, false, {claim, window}, "other");
+        row("a window during the claim, on demand again", true, false, {claim, window, onDemand}, "other");
+        row("a window during the claim, closes", true, false, {claim, window, closes}, "new");
+        row("a window during a claim from before the lock", false, true, {window, onDemand}, "other");
+    }
+
+    /// A quick terminal takes the keyboard with "exclusive" for a moment while the session is locked.
+    void testLayerClaimsTheKeyboardWhileLocked()
+    {
+        QFETCH(const bool, panelHadIt);
+        QFETCH(const bool, opensBefore);
+        QFETCH(const QStringList, steps);
+        QFETCH(const QString, expected);
+        Session s;
+        QVERIFY(s.init());
+        Client other;
+        QVERIFY(other.connect(s.comp));
+        std::unique_ptr<Panel> panel;
+        if (panelHadIt) {
+            panel = openPanelWithKeyboard(s);
+            QVERIFY(panel);
+        }
+        std::unique_ptr<Panel> quick;
+        if (opensBefore) {
+            quick = std::make_unique<Panel>(other);
+            quick->setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+            QCOMPARE(typedInto(s, &other), QStringLiteral("other"));
+        }
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        s.clearLogs();
+        other.pump(s.comp);
+        other.events.clear();
+        if (!opensBefore) {
+            quick = std::make_unique<Panel>(other);
+            quick->takeKeyboardOnDemand();
+            other.pump(s.comp);
+        }
+        for (const QString& step : steps) {
+            if (step == QLatin1String("claim")) {
+                quick->setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+            } else if (step == QLatin1String("on demand")) {
+                quick->takeKeyboardOnDemand();
+            } else if (step == QLatin1String("closes")) {
+                quick.reset();
+            } else {
+                QVERIFY(s.openNew());
+                QCOMPARE(s.comp.activeView(), s.newView);
+            }
+            other.pump(s.comp);
+            QCOMPARE(typedInto(s, &other), QString());
+        }
+        QVERIFY(other.events.isEmpty());
+        lock.unlock(s.comp);
+        QCOMPARE(typedInto(s, &other), expected);
+    }
+
+    /// The output of the surface that claims the keyboard goes away, and the other one claims it already.
+    void testClaimMovesWhenItsOutputGoesAway()
+    {
+        Session s;
+        QVERIFY(s.init(2));
+        Client other;
+        QVERIFY(other.connect(s.comp));
+        QCOMPARE(other.outputs.size(), std::size_t{2});
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        const auto claimOn = [&other](wl_output* output, std::uint32_t layer) {
+            auto panel = std::make_unique<Panel>(other, 0, 1280, 40, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, output, layer);
+            panel->setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+            return panel;
+        };
+        const auto first = claimOn(other.outputs[0], ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY);
+        const auto second = claimOn(other.outputs[1], ZWLR_LAYER_SHELL_V1_LAYER_TOP);
+        other.pump(s.comp);
+        const auto shownOn = [&s](OutputId output) {
+            return std::ranges::count_if(s.comp.layerSurfaces().ids(), [&](LayerSurfaceId id) {
+                const LayerSurfaceHot* const lh = s.comp.layerSurfaces().hot(id);
+                const SurfaceHot* const sh = s.comp.surfaces().hot(lh->surface);
+                return lh->output == output && sh && sh->committed.mapped;
+            });
+        };
+        const OutputId firstOutput = s.comp.outputByName("OUT-1");
+        const OutputId secondOutput = s.comp.outputByName("OUT-2");
+        QCOMPARE(shownOn(firstOutput), 1);
+        QCOMPARE(shownOn(secondOutput), 1);
+        QVERIFY(s.comp.removeOutput(firstOutput));
+        QCOMPARE(shownOn(secondOutput), 1);
+        second->takeKeyboardOnDemand();
+        other.pump(s.comp);
+        QCOMPARE(typedInto(s, &other), QString());
+        QVERIFY(other.events.filter(QStringLiteral("keyboard")).isEmpty());
+        lock.unlock(s.comp);
+        QCOMPARE(typedInto(s, &other), QStringLiteral("other"));
+    }
+
+    void testLayerAndTheNextTab_data()
+    {
+        QTest::addColumn<bool>("closes");
+        QTest::addColumn<QString>("expected");
+        QTest::newRow("the active tab closes") << true << QStringLiteral("panel");
+        QTest::newRow("the active tab leaves the group") << false << QStringLiteral("old");
+    }
+
+    /// The active window is a tab of three. The group shows another tab when this one closes or leaves.
+    void testLayerAndTheNextTab()
+    {
+        QFETCH(const bool, closes);
+        QFETCH(const QString, expected);
+        Session s;
+        QVERIFY(s.init());
+        Window second(s.oldClient, "second");
+        const ViewId secondView = s.map(s.oldClient, second);
+        Window third(s.oldClient, "third");
+        const ViewId thirdView = s.map(s.oldClient, third);
+        const TabGroupId group = s.comp.createTabGroup(s.oldView);
+        QVERIFY(s.comp.addViewToTabGroup(group, secondView));
+        QVERIFY(s.comp.addViewToTabGroup(group, thirdView));
+        QCOMPARE(s.comp.tabGroups().hot(group)->tabCount, 3U);
+        QVERIFY(s.comp.activateTabInGroup(group, s.oldView));
+        const std::unique_ptr<Panel> panel = openPanelWithKeyboard(s);
+        QVERIFY(panel);
+        QCOMPARE(s.comp.activeView(), s.oldView);
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        if (closes) {
+            s.oldWindow->close();
+            s.pump();
+        } else {
+            QVERIFY(s.comp.removeViewFromTabGroup(s.oldView));
+        }
+        QVERIFY(s.comp.activeView() == secondView || s.comp.activeView() == thirdView);
+        QCOMPARE(typedInto(s), QString());
+        lock.unlock(s.comp);
+        QCOMPARE(typedInto(s), expected);
+    }
+
+    /// The active window closes during the lock. An observer then replaces it with another window than the compositor.
+    void testLayerWhenAnObserverChoosesTheNextWindow()
+    {
+        struct Choice
+        {
+            Compositor* comp;
+            ViewId from;
+            ViewId to;
+        };
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(s.openNew(false));
+        Window second(s.oldClient, "second");
+        const ViewId secondView = s.map(s.oldClient, second);
+        s.comp.raiseView(secondView);
+        s.comp.focusView(s.oldView);
+        const std::unique_ptr<Panel> panel = openPanelWithKeyboard(s);
+        QVERIFY(panel);
+        QCOMPARE(s.comp.activeView(), s.oldView);
+        Choice choice{&s.comp, secondView, s.newView};
+        PlacementObserver observer;
+        observer.userData = &choice;
+        observer.onViewFocusChanged = [](void* d, ViewId id) {
+            const Choice& chosen = *static_cast<Choice*>(d);
+            if (id == chosen.from) {
+                chosen.comp->focusView(chosen.to);
+            }
+        };
+        s.comp.setPlacementObserver(observer);
+        const auto reset = qScopeGuard([&s] {
+            s.comp.setPlacementObserver(PlacementObserver{});
+        });
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        s.oldWindow->close();
+        s.pump();
+        QCOMPARE(s.comp.activeView(), s.newView);
+        lock.unlock(s.comp);
+        QCOMPARE(typedInto(s), QStringLiteral("panel"));
+    }
+
+    void testLayerAndAWorkspaceSwitch_data()
+    {
+        QTest::addColumn<bool>("hasActiveWindow");
+        QTest::addColumn<QString>("expected");
+        QTest::newRow("the active window hides") << true << QStringLiteral("panel");
+        QTest::newRow("no window was active") << false << QStringLiteral("old");
+    }
+
+    /// A program switches to the workspace of the window "old" during the lock.
+    void testLayerAndAWorkspaceSwitch()
+    {
+        QFETCH(const bool, hasActiveWindow);
+        QFETCH(const QString, expected);
+        Session s;
+        QVERIFY(s.init());
+        const WorkspaceId other = s.comp.createWorkspace("Other");
+        QVERIFY(s.comp.moveViewToWorkspace(s.oldView, other));
+        if (hasActiveWindow) {
+            QVERIFY(s.openNew());
+        }
+        QCOMPARE(s.comp.activeView(), hasActiveWindow ? s.newView : ViewId{});
+        const std::unique_ptr<Panel> panel = openPanelWithKeyboard(s);
+        QVERIFY(panel);
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        QVERIFY(s.comp.activateWorkspace(other));
+        QCOMPARE(s.comp.activeView(), s.oldView);
+        QCOMPARE(typedInto(s), QString());
+        lock.unlock(s.comp);
+        QCOMPARE(typedInto(s), expected);
+    }
+
+    /// The lock client crashes and another one takes over. No key reaches the panel before the unlock.
+    void testLayerGetsNoKeyWhenTheLockClientCrashes()
+    {
+        Session s;
+        QVERIFY(s.init());
+        const std::unique_ptr<Panel> panel = openPanelWithKeyboard(s);
+        QVERIFY(panel);
+        LockScreen first;
+        QVERIFY(first.lock(s.comp));
+        s.clearLogs();
+        first.crash(s.comp);
+        QVERIFY(s.comp.isSessionLocked());
+        panel->takeKeyboardOnDemand();
+        s.pump();
+        s.useAllInput();
+        QCOMPARE(s.comp.input().keyboardFocus(), SurfaceId{});
+        LockScreen second;
+        QVERIFY(second.lock(s.comp));
+        panel->takeKeyboardOnDemand();
+        s.pump();
+        s.type(KEY_A);
+        s.pump();
+        second.client.pump(s.comp);
+        QCOMPARE(second.client.events.count(QStringLiteral("key 30 1")), 1);
+        QCOMPARE(s.oldClient.events, QStringList());
+        QCOMPARE(s.newClient.events, QStringList());
+        second.unlock(s.comp);
+        QCOMPARE(typedInto(s), QStringLiteral("panel"));
+    }
+
+    /// The lock client gives up before the lock is complete.
+    void testLayerGetsTheKeyboardBackAfterAGivenUpLock()
+    {
+        Session s;
+        QVERIFY(s.init(1, false));
+        const std::unique_ptr<Panel> panel = openPanelWithKeyboard(s);
+        QVERIFY(panel);
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        QVERIFY(!lock.confirmed);
+        lock.giveUp(s.comp);
+        QVERIFY(!s.comp.isSessionLocked());
+        QCOMPARE(typedInto(s), QStringLiteral("panel"));
+    }
+
+    /// The focus follows the mouse, and the pointer rests on a window. No window was active.
+    void testPointerDoesNotTakeTheKeyboardOfTheLayer()
+    {
+        Session s;
+        QVERIFY(s.init());
+        QVERIFY(followTheMouse(s));
+        s.comp.injectPointerMotionAbsolute(1, 1200.0, 700.0);
+        QCOMPARE(s.comp.activeView(), ViewId{});
+        const std::unique_ptr<Panel> panel = openPanelWithKeyboard(s);
+        QVERIFY(panel);
+        QCOMPARE(s.comp.activeView(), ViewId{});
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        s.comp.injectPointerMotionAbsolute(2, 200.0, 200.0);
+        lock.unlock(s.comp);
+        QCOMPARE(typedInto(s), QStringLiteral("panel"));
+    }
+
+    void testHeldKeysStayHidden_data()
+    {
+        QTest::addColumn<bool>("withPanel");
+        QTest::addColumn<bool>("isVirtual");
+        for (const bool isVirtual : {false, true}) {
+            QTest::addRow("window%s", isVirtual ? ", virtual keyboard" : "") << false << isVirtual;
+            QTest::addRow("layer surface%s", isVirtual ? ", virtual keyboard" : "") << true << isVirtual;
+        }
+    }
+
+    /// The user still holds Shift and Return of the password at the unlock.
+    void testHeldKeysStayHidden()
+    {
+        QFETCH(const bool, withPanel);
+        QFETCH(const bool, isVirtual);
+        Session s;
+        QVERIFY(s.init());
+        std::unique_ptr<Panel> panel;
+        if (withPanel) {
+            panel = openPanelWithKeyboard(s);
+            QVERIFY(panel);
+        }
+        VirtualKeyboard keyboard;
+        QVERIFY(!isVirtual || keyboard.connect(s.comp));
+        const auto key = [&](std::uint32_t code, bool pressed) {
+            if (isVirtual) {
+                keyboard.key(s.comp, code, pressed);
+            } else {
+                s.comp.injectKey(1, code, pressed);
+            }
+            s.pump();
+        };
+        Client& client = withPanel ? s.newClient : s.oldClient;
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        key(KEY_LEFTSHIFT, true);
+        key(KEY_ENTER, true);
+        lock.client.pump(s.comp);
+        QCOMPARE(lock.client.events.count(QStringLiteral("key 28 1")), 1);
+        s.clearLogs();
+        client.heldAtEnter = {KEY_ESC};
+        lock.unlock(s.comp);
+        s.pump();
+        QCOMPARE(client.events.filter(QStringLiteral("keyboard enter")).size(), 1);
+        QVERIFY(client.heldAtEnter.empty());
+        key(KEY_ENTER, false);
+        key(KEY_LEFTSHIFT, false);
+        QCOMPARE(client.events.filter(QStringLiteral("key ")), QStringList());
+        QCOMPARE(s.comp.input().keymap().wireState().depressed, 0U);
+        // The next press is for the client again.
+        key(KEY_ENTER, true);
+        key(KEY_ENTER, false);
+        QCOMPARE(client.events.filter(QStringLiteral("key ")),
+                 (QStringList{QStringLiteral("key 28 1"), QStringLiteral("key 28 0")}));
+    }
+
     /// Each way that gives a window the focus. Nothing of it can reach a client before the unlock.
     void testNothingReachesAWindowWhileLocked_data()
     {

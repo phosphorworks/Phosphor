@@ -387,7 +387,7 @@ struct TestClient
 #endif
                     } else if (sv == zwlr_layer_shell_v1_interface.name) {
                         self->layerShell = static_cast<zwlr_layer_shell_v1*>(
-                            wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, 1));
+                            wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, std::min(version, 4U)));
                     } else if (sv == wl_output_interface.name) {
                         static const wl_output_listener kOutputListener = {
                             .geometry =
@@ -3369,6 +3369,105 @@ private Q_SLOTS:
         checkPicture(parked);
         QVERIFY(!QTest::currentTestFailed());
         QVERIFY(parked > 0);
+    }
+
+    void testLayerKeyboardWhenTheEngineReplacesAClosedWindow_data()
+    {
+        QTest::addColumn<bool>("hides");
+        QTest::addColumn<bool>("hasFloatingWindow");
+        QTest::addColumn<bool>("isActive");
+        for (const bool hides : {false, true}) {
+            const char* const end = hides ? "hides" : "closes";
+            QTest::addRow("%s", end) << hides << false << true;
+            // The engine chooses a tile, and the compositor chooses the floating window.
+            QTest::addRow("%s, a floating window is on top", end) << hides << true << true;
+            QTest::addRow("%s, a floating window is active", end) << hides << true << false;
+        }
+    }
+
+    /// A layer surface on demand has the keyboard when the session locks. A tile closes or hides during the lock, and
+    /// the engine can choose the next window. The layer surface still gets the keyboard at the unlock.
+    void testLayerKeyboardWhenTheEngineReplacesAClosedWindow()
+    {
+        QFETCH(const bool, hides);
+        QFETCH(const bool, hasFloatingWindow);
+        QFETCH(const bool, isActive);
+        ModeFixture f;
+        QVERIFY(f.init(QStringLiteral("phosphor-test-p6-lockedclose")));
+        QVERIFY(f.useMode(QStringLiteral("scrolling")));
+        std::array<ViewId, 3> views;
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            QVERIFY(f.open(i, "app.lockedclose", 300, 200));
+            views[i] = f.comp.stackingOrder().back();
+        }
+        if (hasFloatingWindow) {
+            f.floatWindow(views[2]);
+            QVERIFY(f.settle());
+        }
+        f.comp.focusView(views[1]);
+        f.comp.raiseView(views[2]);
+        QVERIFY(f.settle());
+        if (!isActive) {
+            f.comp.focusView(views[2]);
+            QVERIFY(f.settle());
+        }
+
+        QVERIFY(f.client.layerShell);
+        wl_surface* const surface = wl_compositor_create_surface(f.client.compositor);
+        zwlr_layer_surface_v1* const layer = zwlr_layer_shell_v1_get_layer_surface(
+            f.client.layerShell, surface, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "terminal");
+        const auto destroyLayer = qScopeGuard([&] {
+            zwlr_layer_surface_v1_destroy(layer);
+            wl_surface_destroy(surface);
+        });
+        std::uint32_t serial = 0;
+        static const zwlr_layer_surface_v1_listener kListener = {
+            .configure =
+                [](void* data, zwlr_layer_surface_v1*, std::uint32_t configured, std::uint32_t, std::uint32_t) {
+                    *static_cast<std::uint32_t*>(data) = configured;
+                },
+            .closed = [](void*, zwlr_layer_surface_v1*) { },
+        };
+        zwlr_layer_surface_v1_add_listener(layer, &kListener, &serial);
+        zwlr_layer_surface_v1_set_size(layer, 200, 100);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
+        wl_surface_commit(surface);
+        f.client.pump(f.comp);
+        QVERIFY(serial != 0);
+        TestShmBuffer buffer;
+        QVERIFY(buffer.create(f.client.shm, 200, 100));
+        zwlr_layer_surface_v1_ack_configure(layer, serial);
+        wl_surface_attach(surface, buffer.buffer, 0, 0);
+        wl_surface_commit(surface);
+        f.client.pump(f.comp);
+        // The surface is in the middle of the output.
+        f.comp.injectPointerMotionAbsolute(1, 600.0, 400.0);
+        f.comp.injectPointerButton(2, BTN_LEFT, true);
+        f.comp.injectPointerButton(2, BTN_LEFT, false);
+        f.client.pump(f.comp);
+        const SurfaceId terminal = f.comp.input().keyboardFocus();
+        QVERIFY(f.comp.surfaces().hot(terminal));
+        QCOMPARE(f.comp.surfaces().hot(terminal)->role, SurfaceRole::LayerSurface);
+        QCOMPARE(f.comp.activeView(), views[isActive ? 1 : 2]);
+
+        f.comp.setSessionLocked(true);
+        QCOMPARE(f.comp.input().keyboardFocus(), SurfaceId{});
+        if (hides) {
+            wl_surface_attach(f.windows[1].surface, nullptr, 0, 0);
+            wl_surface_commit(f.windows[1].surface);
+            f.client.pump(f.comp);
+            if (hasFloatingWindow) {
+                // The choice of the engine is the last one.
+                QCOMPARE(f.comp.activeView(), views[0]);
+            }
+        } else {
+            f.windows[1].destroy();
+        }
+        QVERIFY(f.settle());
+        QVERIFY(f.comp.activeView() == views[0] || f.comp.activeView() == views[2]);
+        QCOMPARE(f.comp.input().keyboardFocus(), SurfaceId{});
+        f.comp.setSessionLocked(false);
+        QCOMPARE(f.comp.input().keyboardFocus(), terminal);
     }
 
     void testAMovingStripHidesWhatTheStackPushesOut_data()
