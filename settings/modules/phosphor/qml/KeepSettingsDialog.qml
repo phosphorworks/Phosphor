@@ -16,11 +16,18 @@ T.Popup {
     required property QtObject domain
     readonly property int _seconds: domain?.confirmSeconds ?? 0
 
+    function _comesBack(seconds: int): string {
+        return seconds === 1 ? PhosphorI18n.i18n("The old resolution comes back in 1 second.") : PhosphorI18n.i18np("The old resolution comes back in %n seconds.", seconds);
+    }
+
     function _follow(): void {
-        if (_seconds > 0)
+        if (_seconds > 0) {
+            if (!opened)
+                card.spokenText = _comesBack(_seconds);
             open();
-        else
+        } else {
             close();
+        }
     }
 
     objectName: "keepSettingsDialog"
@@ -43,7 +50,7 @@ T.Popup {
         if (domain)
             domain.questionShown = opened;
     }
-    onOpened: keys.forceActiveFocus(Qt.PopupFocusReason)
+    onOpened: card.forceActiveFocus(Qt.PopupFocusReason)
 
     background: Item {}
 
@@ -56,25 +63,18 @@ T.Popup {
 
         // The text stays while the dialog fades out.
         property int shownSeconds: 1
+        // A screen reader reads the time when the question opens, and not again each second.
+        property string spokenText
 
         objectName: "keepSettingsCard"
         title: PhosphorI18n.i18n("Keep these settings?")
-        text: shownSeconds === 1 ? PhosphorI18n.i18n("The old resolution comes back in 1 second.") : PhosphorI18n.i18np("The old resolution comes back in %n seconds.", shownSeconds)
+        text: root._comesBack(shownSeconds)
         acceptText: PhosphorI18n.i18n("Keep")
         rejectText: PhosphorI18n.i18n("Go back")
         defaultAnswer: "reject"
+        Accessible.description: spokenText
         onAccepted: root.domain.keepSettings()
         onRejected: root.domain.goBack()
-
-        // The card shows a focus ring whenever it has the keyboard itself. From here, the keys still go to the card, and
-        // the ring shows only after Tab.
-        Item {
-            id: keys
-
-            objectName: "keepSettingsKeys"
-            Accessible.role: Accessible.StaticText
-            Accessible.name: card.title
-        }
 
         Binding on shownSeconds {
             when: root._seconds > 0
