@@ -88,21 +88,21 @@ QString gestureText(const QString& gesture)
     const QString& way = parts.at(2);
     const int fingers = parts.at(1).toInt();
     if (way == QLatin1String("in")) {
-        return QCoreApplication::translate("phosphor", "Pinch in with %n fingers", nullptr, fingers);
+        return QCoreApplication::translate("phosphor", "%1-finger pinch in").arg(fingers);
     }
     if (way == QLatin1String("out")) {
-        return QCoreApplication::translate("phosphor", "Pinch out with %n fingers", nullptr, fingers);
+        return QCoreApplication::translate("phosphor", "%1-finger pinch out").arg(fingers);
     }
     if (way == QLatin1String("left")) {
-        return QCoreApplication::translate("phosphor", "Swipe left with %n fingers", nullptr, fingers);
+        return QCoreApplication::translate("phosphor", "%1-finger swipe left").arg(fingers);
     }
     if (way == QLatin1String("right")) {
-        return QCoreApplication::translate("phosphor", "Swipe right with %n fingers", nullptr, fingers);
+        return QCoreApplication::translate("phosphor", "%1-finger swipe right").arg(fingers);
     }
     if (way == QLatin1String("up")) {
-        return QCoreApplication::translate("phosphor", "Swipe up with %n fingers", nullptr, fingers);
+        return QCoreApplication::translate("phosphor", "%1-finger swipe up").arg(fingers);
     }
-    return QCoreApplication::translate("phosphor", "Swipe down with %n fingers", nullptr, fingers);
+    return QCoreApplication::translate("phosphor", "%1-finger swipe down").arg(fingers);
 }
 
 } // namespace

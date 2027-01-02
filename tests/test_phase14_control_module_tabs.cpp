@@ -96,6 +96,19 @@ QVariantList storyScreens()
                    {mode(1920, 1080, 60000, true), mode(1280, 720, 60000)})};
 }
 
+/// The user types a number into a field and presses Return.
+void typeNumber(const PageHost& host, QQuickItem* field, const QByteArray& number)
+{
+    auto* const editor = field->property("contentItem").value<QQuickItem*>();
+    editor->forceActiveFocus();
+    QVERIFY(QMetaObject::invokeMethod(editor, "selectAll"));
+    for (const char character : number) {
+        QTest::keyClick(host.window.get(), character);
+    }
+    QTest::keyClick(host.window.get(), Qt::Key_Return);
+    QTRY_COMPARE(field->property("value").toInt(), number.toInt());
+}
+
 class MockOutputs final : public QObject
 {
     Q_OBJECT
@@ -571,12 +584,22 @@ private Q_SLOTS:
         QVERIFY(!shared.isDirty());
         QVERIFY(item("sdrBrightnessControl")->isEnabled());
         QVERIFY(!item("luminanceMaximum")->isEnabled());
+        // The text that the field shows.
+        const auto luminance = [&item](const char* name) {
+            const auto* const editor = item(name)->property("contentItem").value<QQuickItem*>();
+            const QQuickItem* const dash = PageHost::findQuickItem(item(name), QStringLiteral("noNumber"));
+            return (dash->isVisible() ? dash->property("text").toString() : QString())
+                + (editor->opacity() > 0 ? editor->property("text").toString() : QString());
+        };
+        QCOMPARE(luminance("luminanceMinimum"), QStringLiteral("–"));
+        QCOMPARE(luminance("luminanceMaximum"), QStringLiteral("–"));
 
         QVERIFY(
             QMetaObject::invokeMethod(item("colorScreenBar"), "screenPicked", Q_ARG(QString, QStringLiteral("DP-1"))));
         QTRY_VERIFY(item("luminanceMaximum")->isEnabled());
-        QVERIFY(item("luminanceMaximum")->setProperty("value", 800));
-        QVERIFY(QMetaObject::invokeMethod(item("luminanceMaximum"), "valueModified"));
+        QCOMPARE(luminance("luminanceMinimum"), QStringLiteral("0"));
+        typeNumber(host, item("luminanceMaximum"), "800");
+        QCOMPARE(luminance("luminanceMaximum"), QStringLiteral("800"));
         QCOMPARE(screenOf(screens, "DP-1").value(QLatin1String("hdrMaxLuminance")).toInt(), 800);
         QCOMPARE(screenOf(screens, "DP-1").value(QLatin1String("ownColor")).toBool(), true);
 
@@ -613,7 +636,10 @@ private Q_SLOTS:
         screens.apply();
         QTRY_VERIFY(screens.isQuestionShown());
         QTRY_VERIFY(card());
-        QTRY_VERIFY(card()->hasActiveFocus());
+        // The question has the keyboard. Its ring shows only after the Tab key.
+        QTRY_COMPARE(host.window->activeFocusItem(),
+                     PageHost::findQuickItem(card(), QStringLiteral("keepSettingsKeys")));
+        QVERIFY(!card()->hasActiveFocus());
         QVERIFY(card()->property("text").toString().startsWith(QLatin1String("The old resolution comes back in ")));
         // Enter does not keep a picture that the user perhaps does not see.
         QTest::keyClick(host.window.get(), Qt::Key_Return);
@@ -629,6 +655,10 @@ private Q_SLOTS:
         QTRY_VERIFY(screens.isQuestionShown());
         QQuickItem* const keep = PageHost::findQuickItem(card(), QStringLiteral("accept"));
         QVERIFY(keep);
+        QTRY_COMPARE(host.window->activeFocusItem(),
+                     PageHost::findQuickItem(card(), QStringLiteral("keepSettingsKeys")));
+        QTest::keyClick(host.window.get(), Qt::Key_Tab);
+        QTRY_VERIFY(keep->property("visualFocus").toBool());
         QVERIFY(QMetaObject::invokeMethod(keep, "clicked"));
         QTRY_COMPARE(results.count(), 2);
         QCOMPARE(phosphor.outputs.confirms, 1);
@@ -744,12 +774,12 @@ private Q_SLOTS:
 
         // A command of the file stays, and a new gesture comes after it.
         QCOMPARE(item(QStringLiteral("gesture0"))->property("text").toString(),
-                 QStringLiteral("Swipe up with 5 fingers: foot -e"));
+                 QStringLiteral("5-finger swipe up: foot -e"));
         QQuickItem* const gesture = item(QStringLiteral("gestureAddGesture"));
         QQuickItem* const action = item(QStringLiteral("gestureAddAction"));
         QQuickItem* const add = item(QStringLiteral("gestureAdd"));
         QVERIFY(gesture && action && add);
-        QCOMPARE(gesture->property("displayText").toString(), QStringLiteral("Pinch in with 4 fingers"));
+        QCOMPARE(gesture->property("displayText").toString(), QStringLiteral("4-finger pinch in"));
         QCOMPARE(gestures.availableGestures().size(), 20);
         const QVariantList actions = gestures.availableActions();
         const auto overview = std::ranges::find_if(actions, [](const QVariant& option) {
@@ -764,7 +794,7 @@ private Q_SLOTS:
                  QStringLiteral("pinch:4:in"));
         QTRY_VERIFY(item(QStringLiteral("gesture1")));
         QCOMPARE(item(QStringLiteral("gesture1"))->property("text").toString(),
-                 QStringLiteral("Pinch in with 4 fingers: Toggle overview"));
+                 QStringLiteral("4-finger pinch in: Toggle overview"));
 
         // The button of the last row goes with it, so the keys go to the button that adds a gesture.
         host.window->requestActivate();
@@ -778,7 +808,7 @@ private Q_SLOTS:
         host.verifyNoWarnings();
     }
 
-    void gestureTextsHavePluralForms()
+    void gestureTexts()
     {
         GesturesDomain gestures(nullptr);
         const auto text = [&gestures](const QString& gesture) {
@@ -792,12 +822,12 @@ private Q_SLOTS:
         const PluralForms catalog;
         PhosphorQmlI18n texts;
         QCOMPARE(texts.i18np(QStringLiteral("%n seconds"), 3), QStringLiteral("few: 3 seconds"));
-        QCOMPARE(text(QStringLiteral("pinch:2:in")), QStringLiteral("few: Pinch in with 2 fingers"));
-        QCOMPARE(text(QStringLiteral("pinch:5:out")), QStringLiteral("many: Pinch out with 5 fingers"));
-        QCOMPARE(text(QStringLiteral("swipe:3:left")), QStringLiteral("few: Swipe left with 3 fingers"));
-        QCOMPARE(text(QStringLiteral("swipe:5:right")), QStringLiteral("many: Swipe right with 5 fingers"));
-        QCOMPARE(text(QStringLiteral("swipe:4:up")), QStringLiteral("few: Swipe up with 4 fingers"));
-        QCOMPARE(text(QStringLiteral("swipe:5:down")), QStringLiteral("many: Swipe down with 5 fingers"));
+        QCOMPARE(text(QStringLiteral("pinch:2:in")), QStringLiteral("2-finger pinch in"));
+        QCOMPARE(text(QStringLiteral("pinch:5:out")), QStringLiteral("5-finger pinch out"));
+        QCOMPARE(text(QStringLiteral("swipe:3:left")), QStringLiteral("3-finger swipe left"));
+        QCOMPARE(text(QStringLiteral("swipe:5:right")), QStringLiteral("5-finger swipe right"));
+        QCOMPARE(text(QStringLiteral("swipe:4:up")), QStringLiteral("4-finger swipe up"));
+        QCOMPARE(text(QStringLiteral("swipe:5:down")), QStringLiteral("5-finger swipe down"));
         QCOMPARE(text(QStringLiteral("swipe:2:down")), QString());
     }
 
@@ -1260,6 +1290,7 @@ private Q_SLOTS:
         if (QTest::currentTestFailed()) {
             return;
         }
+        QCOMPARE(item("sectionFiles")->property("text").toString(), QStringLiteral("Files"));
         QVERIFY(!item("configFileControl")->isEnabled());
         QVERIFY(!item("configurationMistake")->isVisible());
         QQuickItem* const reload = item("configWatchReloadControl");
@@ -1295,6 +1326,26 @@ private Q_SLOTS:
         QVERIFY(!configuration.importConfigFromFile(path));
         QTRY_VERIFY(item("configurationResult")->isVisible());
         QCOMPARE(item("configurationResult")->property("kind").toString(), QStringLiteral("error"));
+        const auto result = [&item] {
+            return item("configurationResult")->property("text").toString();
+        };
+        QCOMPARE(result(), QStringLiteral("config.json is not imported. Line 2 is not correct."));
+        const auto importText = [&](const QByteArray& text) {
+            const QString name = dir.filePath(QStringLiteral("other.json"));
+            QFile other(name);
+            if (!other.open(QIODevice::WriteOnly | QIODevice::Truncate) || other.write(text) != text.size()) {
+                return QString();
+            }
+            other.close();
+            return configuration.importConfigFromFile(name) ? QString() : result();
+        };
+        QCOMPARE(importText(""), QStringLiteral("other.json is not imported. An error occurred."));
+        const QString wrongValue = importText(R"({"configWatchReload": "no"})");
+        QVERIFY2(wrongValue.startsWith(QLatin1String("other.json is not imported. configWatchReload")),
+                 qPrintable(wrongValue));
+        QVERIFY(!configuration.exportConfigToFile(dir.filePath(QStringLiteral("none/copy.json"))));
+        QVERIFY2(result().startsWith(QLatin1String("copy.json is not exported. ")), qPrintable(result()));
+        QVERIFY(result().endsWith(QLatin1Char('.')));
         QVERIFY(configuration.importConfigFromFile(good));
         QCOMPARE(item("configurationResult")->property("kind").toString(), QStringLiteral("success"));
         QVERIFY(configuration.configWatchReload());
@@ -1514,6 +1565,14 @@ private Q_SLOTS:
         QTRY_VERIFY(!configuration.fileMessage().isEmpty());
         QVERIFY(!configuration.importConfigFromFile(path));
         host.captureShots(QStringLiteral("compatibility-configuration-mistake"), folder, 420);
+        QVERIFY(!configuration.exportConfigToFile(dir.filePath(QStringLiteral("none/copy.json"))));
+        host.captureShots(QStringLiteral("compatibility-configuration-export-failed"), folder, 420);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write("{}");
+        file.close();
+        QTRY_VERIFY(configuration.fileMessage().isEmpty());
+        QVERIFY(configuration.importConfigFromFile(path));
+        host.captureShots(QStringLiteral("compatibility-configuration-imported"), folder, 420);
         host.verifyNoWarnings();
     }
 
@@ -1627,6 +1686,11 @@ private Q_SLOTS:
             QVERIFY(QMetaObject::invokeMethod(bar, "screenPicked", Q_ARG(QString, QStringLiteral("DP-1"))));
             screens.setScreenSdrBrightness(QStringLiteral("DP-1"), 300);
             host.captureShots(QStringLiteral("screens-color-screen"), folder, 360);
+            screens.setScreenHdr(QStringLiteral("DP-1"), true);
+            screens.setScreenLuminance(QStringLiteral("DP-1"), 0, 600);
+            host.captureShots(QStringLiteral("screens-color-screen-hdr"), folder, 360);
+            typeNumber(host, PageHost::findQuickItem(host.page, QStringLiteral("luminanceMaximum")), "800");
+            host.captureShots(QStringLiteral("screens-color-screen-typed"), folder, 360);
             host.verifyNoWarnings();
         }
     }
