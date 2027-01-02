@@ -298,10 +298,7 @@ void Compositor::setEffectsConfig(const EffectsConfig& config)
         cancelAllLayoutCrossfades();
         cancelAllTabSwitches();
         m_heldMoves.clear();
-        m_stripScrollStates.clear();
-        if (m_motionHooks.onCancelStripAnimations) {
-            m_motionHooks.onCancelStripAnimations(m_motionHooks.userData);
-        }
+        endStripScrolls();
         destroyMotionTrack(m_desktopPeek.motionTrackId);
         if (m_desktopPeek.active) {
             m_desktopPeek.active = false;
@@ -2934,8 +2931,19 @@ void Compositor::clearOutputStripScrollState(OutputId outputId)
     }
 }
 
+void Compositor::endStripScrolls()
+{
+    m_stripScrollStates.clear();
+    if (m_motionHooks.onCancelStripAnimations) {
+        m_motionHooks.onCancelStripAnimations(m_motionHooks.userData);
+    }
+}
+
 const StripScrollState* Compositor::activeStripScrollForOutput(OutputId outputId) const noexcept
 {
+    if (m_sessionLocked) {
+        return nullptr;
+    }
     const auto it = std::ranges::find_if(m_stripScrollStates, [outputId](const StripScrollState& s) {
         return s.output == outputId && s.active;
     });
@@ -2944,6 +2952,9 @@ const StripScrollState* Compositor::activeStripScrollForOutput(OutputId outputId
 
 const StripScrollState* Compositor::activeStripScroll(const StripId& strip) const noexcept
 {
+    if (m_sessionLocked) {
+        return nullptr;
+    }
     const auto it = std::ranges::find_if(m_stripScrollStates, [&strip](const StripScrollState& s) {
         return s.output == strip.output && s.part == strip.part && s.active;
     });

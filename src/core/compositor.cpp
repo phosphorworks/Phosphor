@@ -20081,6 +20081,8 @@ void Compositor::setSessionLocked(bool locked)
         m_scene.setEnabled(m_layerLock, true);
         cancelActivePointerGestures(0);
         cancelActiveTouches();
+        // After the gestures, because a pan that ends lets its strip glide back.
+        endStripScrolls();
         m_wlTabletV2.releaseAllProximityAndPadFocus(0);
         m_wlSeat.setPointerFocus(SurfaceId{}, 0.0, 0.0);
         focusLockSurface();
