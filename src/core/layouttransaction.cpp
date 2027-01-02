@@ -32,6 +32,7 @@ void LayoutTransactionManager::endEntry(Compositor& compositor, const LayoutTran
     if (vh && !keepPending) {
         vh->pendingGeometry = vh->geometry;
     }
+    compositor.noteStripChange(entry.output);
     // The picture of the strip had the view away from its place.
     if (vh && vh->strip.left() != std::array<std::int32_t, 2>{}) {
         compositor.damageAllOutputs();
@@ -335,8 +336,17 @@ std::uint64_t LayoutTransactionManager::beginTransaction(Compositor& compositor,
     Transaction transaction;
     transaction.entries.reserve(deduped.size());
 
+    std::vector<std::pair<OutputId, std::vector<OverviewStripPlace>>> places; // Once for each output
     for (const LayoutTransactionTarget& target : deduped) {
         if (std::optional<LayoutTransactionEntry> entry = openEntry(compositor, target)) {
+            const RectI frame = compositor.contentToFrameGeometry(entry->view, entry->targetGeometry);
+            if (entry->strip.output.isValid() && compositor.isOutOfView(frame)) {
+                auto known = std::ranges::find(places, entry->strip.output, &decltype(places)::value_type::first);
+                if (known == places.end()) {
+                    known = places.emplace(known, entry->strip.output, compositor.stripPlacesOn(entry->strip.output));
+                }
+                entry->parked = Compositor::parkedFrom(known->second, entry->view, frame).value_or(entry->parked);
+            }
             transaction.entries.push_back(*entry);
         }
     }
@@ -466,6 +476,12 @@ bool LayoutTransactionManager::replaceTarget(Compositor& compositor, const Layou
             }
             next->strip = entry.strip;
             next->scrolled = entry.scrolled;
+            next->parked = next->strip.output.isValid()
+                ? compositor
+                      .parkedOffset(next->view, next->strip.output,
+                                    compositor.contentToFrameGeometry(next->view, next->targetGeometry))
+                      .value_or(entry.parked)
+                : entry.parked;
             entry = *next;
             transaction.deadlineNs = std::max(transaction.deadlineNs, deadlineFrom(nowNs, transaction.timeoutNs));
             if (unlocked) {

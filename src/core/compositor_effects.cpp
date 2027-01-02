@@ -1440,7 +1440,7 @@ void Compositor::startLayoutCrossfadeIfEligible(ViewId viewId, const RectI& oldG
 }
 
 void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const RectI& newGeom, LayoutCrossfadeKind kind,
-                                    const std::array<std::int32_t, 2>& shownBy)
+                                    const std::optional<std::array<std::int32_t, 2>>& shownBy)
 {
     if (!m_effectsConfig.animationsEnabled || m_effectsConfig.layoutTransitionMs == 0) {
         return;
@@ -1478,9 +1478,14 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
         replaced->parkBy(parkedAfter);
         departure = replaced->interpolatedRect();
     } else {
-        const std::array<std::int32_t, 2> parkedBefore = parkedAt(oldGeom);
-        departure = oldGeom.translated(parkedAfter[0] - parkedBefore[0] + shownBy[0],
-                                       parkedAfter[1] - parkedBefore[1] + shownBy[1]);
+        std::array<std::int32_t, 2> shown;
+        if (shownBy) {
+            shown = *shownBy;
+        } else {
+            const std::array<std::int32_t, 2> parkedBefore = parkedAt(oldGeom);
+            shown = {-parkedBefore[0], -parkedBefore[1]};
+        }
+        departure = oldGeom.translated(parkedAfter[0] + shown[0], parkedAfter[1] + shown[1]);
     }
     // The crop shows this part of the content now. The snapshot has to hold the same part.
     const RectI cropShown = contentClip(*vh);
@@ -1734,19 +1739,21 @@ bool Compositor::isOutOfView(const RectI& frame) const noexcept
     });
 }
 
-std::optional<std::array<std::int32_t, 2>> Compositor::parkedOffset(ViewId viewId, OutputId output,
-                                                                    const RectI& frame) const
+std::optional<std::array<std::int32_t, 2>> Compositor::parkedFrom(std::span<const OverviewStripPlace> places,
+                                                                  ViewId viewId, const RectI& frame) noexcept
 {
-    using Offset = std::array<std::int32_t, 2>;
-    if (!isOutOfView(frame)) {
-        return Offset{};
-    }
-    const std::vector<OverviewStripPlace> places = stripPlacesOn(output);
     const auto place = std::ranges::find(places, viewId, &OverviewStripPlace::view);
     if (place == places.end()) {
         return std::nullopt;
     }
-    return place->overflows ? Offset{} : Offset{frame.x - place->x, frame.y - place->y};
+    return place->overflows ? std::array<std::int32_t, 2>{} : std::array{frame.x - place->x, frame.y - place->y};
+}
+
+std::optional<std::array<std::int32_t, 2>> Compositor::parkedOffset(ViewId viewId, OutputId output,
+                                                                    const RectI& frame) const
+{
+    return isOutOfView(frame) ? parkedFrom(stripPlacesOn(output), viewId, frame)
+                              : std::optional(std::array<std::int32_t, 2>{});
 }
 
 std::array<std::int32_t, 2> Compositor::stripShift(ViewId viewId, const ViewHot& vh) const noexcept
@@ -1766,7 +1773,11 @@ std::optional<std::array<std::int32_t, 2>> Compositor::restShift(ViewId viewId, 
         return std::nullopt;
     }
     // A window that comes into a strip is at its own place until then.
-    return vh->strip.id.output == output ? vh->strip.left() : std::array<std::int32_t, 2>{};
+    if (vh->strip.id.output != output) {
+        return std::array<std::int32_t, 2>{};
+    }
+    const std::array<std::int32_t, 2> left = vh->strip.left();
+    return std::array{left[0] - vh->strip.parked[0], left[1] - vh->strip.parked[1]};
 }
 
 std::optional<std::array<std::int32_t, 2>> Compositor::waitingShift(ViewId viewId, OutputId output) const noexcept
@@ -1802,6 +1813,72 @@ void Compositor::scrollStrip(const StripId& strip, std::int32_t x, std::int32_t 
             vh->strip.scrolled[1] += y;
         }
     }
+    noteStripChange(strip.output);
+}
+
+void Compositor::noteStripChange(OutputId output)
+{
+    const std::vector<OutputId> changed = output.isValid() ? std::vector{output} : m_outputs.ids();
+    for (const OutputId id : changed) {
+        if (!std::ranges::contains(m_changedStrips, id)) {
+            m_changedStrips.push_back(id);
+        }
+    }
+}
+
+void Compositor::refreshStripPlaces(std::span<const LayoutTransactionTarget> next)
+{
+    for (const OutputId output : std::exchange(m_changedStrips, {})) {
+        const OutputHot* const oh = m_outputs.hot(output);
+        if (!oh) {
+            continue;
+        }
+        for (const OverviewStripPlace& place : stripPlacesOn(output)) {
+            const ViewHot* const vh = m_views.hot(place.view);
+            if (!vh || vh->floating || vh->interactiveMoving || vh->output != output) {
+                continue;
+            }
+            const StripId strip{.output = output, .part = place.part};
+            const RectI frame = viewFrameGeometry(place.view);
+            StripPlace record = vh->strip;
+            const auto target = std::ranges::find_if(next, [&](const LayoutTransactionTarget& candidate) {
+                return shownTabFor(candidate.view) == place.view;
+            });
+            const bool waits = m_layoutTransactions.entryFor(place.view);
+            const bool startsToWait =
+                target != next.end() && record.id == strip && activeStripScroll(strip) && isOutOfView(frame);
+            if (waits || startsToWait) {
+                if (record.id != strip) {
+                    continue;
+                }
+                // A window that the picture shows must not jump. One that stays out of view must not come in over the
+                // others at its new place. The end of the wait brings these records up to date.
+                const std::array<std::int32_t, 2> by = stripShift(place.view, *vh);
+                const RectI shown = frame.translated(by[0] - record.parked[0], by[1] - record.parked[1]);
+                const RectI area = place.area.isEmpty() ? oh->logicalGeometry : place.area;
+                if (shown.intersects(area)
+                    || isOutOfView(target != next.end() ? target->targetGeometry : vh->pendingGeometry)) {
+                    continue;
+                }
+            } else if (record.id != strip) {
+                // A move that the user cancels gives the tile its place back. A window that comes into the strip is
+                // still at a place of its own.
+                if (!isOutOfView(frame) && (frame.x != place.x || frame.y != place.y)) {
+                    continue;
+                }
+                record = record.after(strip, record.scrolled);
+            }
+            record.parked = {};
+            if (isOutOfView(frame) && !place.overflows) {
+                // The place has the whole scroll of the strip, and the geometry does not have the part that is left.
+                const std::array<std::int32_t, 2> left = record.left();
+                record.parked = {frame.x - place.x + left[0], frame.y - place.y + left[1]};
+            }
+            if (record != vh->strip) {
+                setStripPlace(place.view, record);
+            }
+        }
+    }
 }
 
 void Compositor::setStripPlace(ViewId viewId, const StripPlace& place)
@@ -1822,7 +1899,9 @@ void Compositor::setStripPlace(ViewId viewId, const StripPlace& place)
 void Compositor::takeStripPlace(const LayoutTransactionEntry& entry)
 {
     if (const ViewHot* const vh = m_views.hot(entry.view)) {
-        setStripPlace(entry.view, vh->strip.after(entry.strip, entry.scrolled));
+        StripPlace place = vh->strip.after(entry.strip, entry.scrolled);
+        place.parked = entry.parked;
+        setStripPlace(entry.view, place);
     }
 }
 
@@ -1835,8 +1914,10 @@ void Compositor::settleStripPlaces()
             || m_layoutTransactions.entryFor(viewId)) {
             continue;
         }
+        noteStripChange(vh->strip.id.output);
         setStripPlace(viewId, vh->strip.after(vh->floating ? StripId{} : vh->strip.id, vh->strip.scrolled));
     }
+    refreshStripPlaces();
 }
 
 void Compositor::setMorphTargetSize(ViewId viewId, const RectI& target, bool followsResize) noexcept
@@ -7390,8 +7471,15 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
         const StripScrollState* const strip = stripOf(place);
         auto [x, y] = shiftOf(strip);
         RectI area;
+        const auto waiting = waitingShift(vid, outputId);
         if (const RectI frame = viewFrameGeometry(vid); isOutOfView(frame)) {
-            if (strip && place && !place->overflows) {
+            if (waiting && vh->strip.parked != std::array<std::int32_t, 2>{}) {
+                // Its new target can be out of the strip.
+                x = (*waiting)[0];
+                y = (*waiting)[1];
+                const StripScrollState* const own = activeStripScroll(vh->strip.id);
+                area = own ? own->partLogical : RectI{};
+            } else if (strip && place && !place->overflows) {
                 x += place->x - frame.x;
                 y += place->y - frame.y;
                 area = place->area;
@@ -7404,7 +7492,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
             area = partOfColumn(vid, *vh);
             // The picture has the scroll already, and a window that waits for its client has its old place.
             // Its target can be out of the strip.
-            if (const auto waiting = waitingShift(vid, outputId)) {
+            if (waiting) {
                 x = (*waiting)[0];
                 y = (*waiting)[1];
             }

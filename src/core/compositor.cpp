@@ -14254,10 +14254,23 @@ bool Compositor::setViewGeometryImpl(ViewId viewId, const RectI& geometry, bool 
     }
     // A tile stays in its strip, which can move. Before the animation, because that one starts from the new place.
     const bool staysInStrip = !vh->floating && vh->strip.id.output == nextOutput;
+    const auto parkedAt = [&](OutputId output, const RectI& content) {
+        return parkedOffset(viewId, output, contentToFrameGeometry(viewId, content))
+            .value_or(std::array<std::int32_t, 2>{});
+    };
+    std::array<std::int32_t, 2> parked = vh->strip.parked;
+    if (parked == std::array<std::int32_t, 2>{} && !oldGeom.isEmpty()) {
+        parked = parkedAt(vh->output, oldGeom);
+    }
     const std::array<std::int32_t, 2> shownBefore = stripShift(viewId, *vh);
-    setStripPlace(viewId, vh->strip.after(staysInStrip ? vh->strip.id : StripId{}, vh->strip.scrolled));
+    StripPlace place = vh->strip.after(staysInStrip ? vh->strip.id : StripId{}, vh->strip.scrolled);
+    if (staysInStrip) {
+        place.parked = parkedAt(nextOutput, geometry);
+    }
+    setStripPlace(viewId, place);
     const std::array<std::int32_t, 2> shownAfter = stripShift(viewId, *vh);
-    const std::array<std::int32_t, 2> shownBy{shownBefore[0] - shownAfter[0], shownBefore[1] - shownAfter[1]};
+    const std::array<std::int32_t, 2> shownBy{shownBefore[0] - shownAfter[0] - parked[0],
+                                              shownBefore[1] - shownAfter[1] - parked[1]};
 
     if (skipAnimation && oldGeom != geometry) {
         cancelLayoutCrossfade(viewId);
@@ -17384,6 +17397,8 @@ void Compositor::dispatchInteractiveResizeGeometry(const RectI& geometry)
 std::uint64_t Compositor::beginLayoutTransaction(std::span<const LayoutTransactionTarget> targets,
                                                  std::uint64_t timeoutNs)
 {
+    // The record of a window that waits does not follow its strip any more.
+    refreshStripPlaces(targets);
     // The tabs of a group share one frame, so the tab that shows takes the target of a hidden one. A fullscreen view
     // keeps the area of its output.
     std::vector<LayoutTransactionTarget> shownTargets;
@@ -19170,6 +19185,7 @@ void Compositor::endInteractiveGrab(bool cancelled, bool restorePointerFocus, st
         vh->interactiveMoving = false;
         vh->interactiveResizing = false;
         vh->resizeEdges = 0;
+        noteStripChange(vh->output); // A cancelled move gives a tile its place back, and no layout follows.
         if (isResize) {
             XdgToplevelHot* const resizedTl = vh->toplevel.isValid() ? m_xdgToplevels.hot(vh->toplevel) : nullptr;
             // A new state can have begun after the client got the choice.

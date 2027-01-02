@@ -3430,10 +3430,11 @@ public:
                               std::uint32_t durationMs);
     void startViewFocusAnimation(ViewId viewId, std::uint32_t durationMs = 0);
     /// Start a geometry morph transition with explicit kind (LayoutSwitch / PlaceIn / PlaceOut).
-    /// @p shownBy is how far from @p oldGeom the picture of a strip shows the view.
+    /// @p shownBy is how far from @p oldGeom the view is shown. Without it, the view is at @p oldGeom, or at its place
+    /// in the strip when that is out of view.
     void startGeometryMorph(ViewId viewId, const RectI& oldGeom, const RectI& newGeom,
                             LayoutCrossfadeKind kind = LayoutCrossfadeKind::LayoutSwitch,
-                            const std::array<std::int32_t, 2>& shownBy = {});
+                            const std::optional<std::array<std::int32_t, 2>>& shownBy = {});
     /// Start a held interactive move animation state (wobble / phosphor-vortex).
     void beginHeldMove(ViewId viewId, double pointerX, double pointerY);
     void updateHeldMove(ViewId viewId, const RectI& newGeom, double pointerX, double pointerY);
@@ -3543,9 +3544,24 @@ public:
     void setStripPlace(ViewId viewId, const StripPlace& place);
     /// The view of @p entry gets its target, with the scroll that the target has.
     void takeStripPlace(const LayoutTransactionEntry& entry);
+    /// The layout of @p output changed, or of each output when it is invalid, so its strips can have other places for
+    /// their windows. See refreshStripPlaces().
+    void noteStripChange(OutputId output);
+    /// Brings the records of the tiles up to date with the strips that changed. The record of a tile that does not show
+    /// has the distance from its place, and a tile that does not wait is in the strip that has a place for it. A window
+    /// that is shown while it waits for its client keeps its record, because it must not jump. One that waits for a
+    /// place out of view keeps it too. The windows of @p next start to wait now.
+    void refreshStripPlaces(std::span<const LayoutTransactionTarget> next = {});
     /// The places that the strips of @p output have for their windows.
     [[nodiscard]] std::vector<OverviewStripPlace> stripPlacesOn(OutputId output) const;
     [[nodiscard]] bool isOutOfView(const RectI& frame) const noexcept;
+    /// How far @p frame of @p viewId is from its place in a strip on @p output, when the layout keeps it out of view.
+    /// Zero in view. Nothing when the view is out of view and no strip that shows has a place for it.
+    [[nodiscard]] std::optional<std::array<std::int32_t, 2>> parkedOffset(ViewId viewId, OutputId output,
+                                                                          const RectI& frame) const;
+    /// The same for a frame that is out of view, when the caller has the places.
+    [[nodiscard]] static std::optional<std::array<std::int32_t, 2>>
+    parkedFrom(std::span<const OverviewStripPlace> places, ViewId viewId, const RectI& frame) noexcept;
 
     /// Tells the morph of @p viewId the size of @p target, which the view gets now. The client can commit its old size
     /// before the next frame. With @p followsResize, the morph takes each new target at once.
@@ -4591,10 +4607,6 @@ private:
     void followMorphTarget(LayoutCrossfadeState& cf, const ViewHot& vh);
     /// Shows each strip at its place at rest at once. A pan that a touchpad still holds goes on.
     void endStripScrolls();
-    /// How far @p frame of @p viewId is from its place in a strip on @p output, when the layout keeps it out of view.
-    /// Zero in view. Nothing when the view is out of view and no strip that shows has a place for it.
-    [[nodiscard]] std::optional<std::array<std::int32_t, 2>> parkedOffset(ViewId viewId, OutputId output,
-                                                                          const RectI& frame) const;
     /// How far a view that waits for its client is from its place in a desktop at rest on @p output. Nothing for a view
     /// that is at its geometry.
     [[nodiscard]] std::optional<std::array<std::int32_t, 2>> restShift(ViewId viewId, OutputId output) const noexcept;
@@ -4667,6 +4679,7 @@ private:
     std::vector<HeldMoveState> m_heldMoves;
     std::vector<TabSwitchState> m_tabSwitches;
     std::vector<StripScrollState> m_stripScrollStates;
+    std::vector<OutputId> m_changedStrips; ///< See noteStripChange()
     DesktopPeekState m_desktopPeek{};
     WorkspaceStreamState m_workspaceStream{};
     std::uint64_t m_legSeedCounter = 1;

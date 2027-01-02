@@ -851,6 +851,9 @@ struct StripPlace
     StripId id; ///< The strip whose layout gave the geometry. It has no output when something else gave it.
     std::array<std::int32_t, 2> scrolled{}; ///< How far the strips of the view scrolled while they had it
     std::array<std::int32_t, 2> taken{}; ///< The part of it that the geometry of the view has
+    /// How far the geometry is from the place in the strip, because the layout keeps the view out of view. Zero in
+    /// view.
+    std::array<std::int32_t, 2> parked{};
 
     [[nodiscard]] std::array<std::int32_t, 2> left() const noexcept
     {
@@ -861,7 +864,7 @@ struct StripPlace
     [[nodiscard]] StripPlace after(const StripId& strip, const std::array<std::int32_t, 2>& upTo) const noexcept
     {
         // Another strip did not scroll since then.
-        return {.id = strip, .scrolled = scrolled, .taken = strip == id ? upTo : scrolled};
+        return {.id = strip, .scrolled = scrolled, .taken = strip == id ? upTo : scrolled, .parked = {}};
     }
 
     [[nodiscard]] bool operator==(const StripPlace&) const noexcept = default;
