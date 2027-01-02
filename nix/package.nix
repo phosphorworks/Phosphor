@@ -58,37 +58,45 @@ let
   # derivation and passed to CMake via PHOSPHOR_DEPS_ARCHIVES under its exact
   # FILE name. fetchurl hashes the archive file directly to match the CMake pin.
   phosphorLibsArchive = {
-    name = "phosphor-libs-85bf7c428dbd424fa32dc7ab6123ae662d93b9ae.tar.gz";
+    name = "phosphor-libs-072cf53ac473a0bd7dd8164e7fa6a011f42a196c.tar.gz";
     path = fetchurl {
-      url = "https://github.com/phosphorworks/phosphor-libs/archive/85bf7c428dbd424fa32dc7ab6123ae662d93b9ae.tar.gz";
-      # sha256 7594934f61f3f002ea8ee2f7402eee2cf1ae92fecbc95cc5db189463da43af32
-      hash = "sha256-dZSTT2Hz8ALqjuL3QC7uLPGukv7LyVzF2xiUY9pDrzI=";
+      url = "https://github.com/phosphorworks/phosphor-libs/archive/072cf53ac473a0bd7dd8164e7fa6a011f42a196c.tar.gz";
+      # sha256 285b6f095c7ae1cf9ee4abac9dadc100cac35cea3cc1bc75f71c12516932c8ce
+      hash = "sha256-KFtvCVx64c+e5Kusna3BAMrDXOo8wbx19xwSUWkyyM4=";
     };
   };
   depsArchives = linkFarm "phosphor-deps-archives" [
     phosphorLibsArchive
     {
-      name = "phosphor-engine-libs-ea17677a164db0e78291e3b2d72880de11dfcade.tar.gz";
+      name = "phosphor-engine-libs-8e0c30942249d03965f07f57960e26e51de44a92.tar.gz";
       path = fetchurl {
-        url = "https://github.com/phosphorworks/phosphor-engine-libs/archive/ea17677a164db0e78291e3b2d72880de11dfcade.tar.gz";
-        # sha256 caacf6e6bdaf16d09241051817aa3206edf1a293e2c2a93dae742220e67c8bcf
-        hash = "sha256-yqz25r2vFtCSQQUYF6oyBu3xopPiwqk9rnQiIOZ8i88=";
+        url = "https://github.com/phosphorworks/phosphor-engine-libs/archive/8e0c30942249d03965f07f57960e26e51de44a92.tar.gz";
+        # sha256 717d20c80aa32ac81c3e0acfa05f630490f13fc856ee82d523ff11dd0e38383c
+        hash = "sha256-cX0gyAqjKsgcPgrPoF9jBJDxP8hW7oLVI/8R3Q44ODw=";
       };
     }
     {
-      name = "phosphor-mode-scrolling-ae3ddda23df30a8a01d379bbe877ce99eacd26f9.tar.gz";
+      name = "phosphor-mode-scrolling-8466db98f3362b282402957b76ec11b4118b380f.tar.gz";
       path = fetchurl {
-        url = "https://github.com/phosphorworks/phosphor-mode-scrolling/archive/ae3ddda23df30a8a01d379bbe877ce99eacd26f9.tar.gz";
-        # sha256 4687e81ae83ea3a186445672feba5e1592f70e6fe2d142a4a1850b951d9953c8
-        hash = "sha256-RofoGug+o6GGRFZy/rpeFZL3Dm/i0UKkoYULlR2ZU8g=";
+        url = "https://github.com/phosphorworks/phosphor-mode-scrolling/archive/8466db98f3362b282402957b76ec11b4118b380f.tar.gz";
+        # sha256 eccac9df62b6b4b5e9979ab87ade3b8377b9e778b412f7f1e9a2e689e05ac789
+        hash = "sha256-7MrJ32K2tLXpl5q4et47g3e553i0Evfx6aLmieBax4k=";
       };
     }
     {
-      name = "phosphor-components-e16404114ebede0bd3c76417db72257eda41451a.tar.gz";
+      name = "phosphor-mode-tiling-2b82d26e4ed8dee9f978bed6dd501d5b594da63f.tar.gz";
       path = fetchurl {
-        url = "https://github.com/phosphorworks/phosphor-components/archive/e16404114ebede0bd3c76417db72257eda41451a.tar.gz";
-        # sha256 e7c1e2f1cfd567c3bcc3e855ceca933ed628138cbaed60647c948c90f3fe8c2d
-        hash = "sha256-58Hi8c/VZ8O8w+hVzsqTPtYoE4y67WBkfJSMkPP+jC0=";
+        url = "https://github.com/phosphorworks/phosphor-mode-tiling/archive/2b82d26e4ed8dee9f978bed6dd501d5b594da63f.tar.gz";
+        # sha256 b7c55b71ac2906380d47c7f931888b0611af8e6cfdf85b946fc0112b0a57aa3e
+        hash = "sha256-t8VbcawpBjgNR8f5MYiLBhGvjmz9+FuUb8ARKwpXqj4=";
+      };
+    }
+    {
+      name = "phosphor-components-7de49d94aeb0e34bdfa95fa5a8123073c1cd41ab.tar.gz";
+      path = fetchurl {
+        url = "https://github.com/phosphorworks/phosphor-components/archive/7de49d94aeb0e34bdfa95fa5a8123073c1cd41ab.tar.gz";
+        # sha256 ad9f4f770f7d8dc20e05965b8c7ffd2f854b0946579ced879d35b437d92cb290
+        hash = "sha256-rZ9Pdw99jcIOBZZbjH/9L4VLCUZXnO2HnTW0N9ksspA=";
       };
     }
     {
@@ -196,17 +204,15 @@ stdenv.mkDerivation {
     patchShebangs scripts/nested
   '';
 
-  # placement.so, the split placement mode modules (placement-snapping.so,
-  # placement-tiling.so, placement-scrolling.so), and the shared
-  # phosphor-components and phosphor-settings translation catalogs ship from
+  # placement.so, placement-snapping.so, and the shared phosphor-components,
+  # phosphor-design, and phosphor-settings translation catalogs ship from
   # Facet. Remove the subproject copies so Phosphor and Facet do not collide in
   # Nix profiles.
   postInstall = ''
     rm -f "$out/${qt6.qtbase.qtPluginPrefix}/phosphor-works/control/placement.so" \
           "$out/${qt6.qtbase.qtPluginPrefix}/phosphor-works/control/placement-snapping.so" \
-          "$out/${qt6.qtbase.qtPluginPrefix}/phosphor-works/control/placement-tiling.so" \
-          "$out/${qt6.qtbase.qtPluginPrefix}/phosphor-works/control/placement-scrolling.so" \
           "$out"/share/phosphor-works/translations/phosphor-components_*.qm \
+          "$out"/share/phosphor-works/translations/phosphor-design_*.qm \
           "$out"/share/phosphor-works/translations/phosphor-settings_*.qm
   '';
 
