@@ -5,8 +5,8 @@
 # shared C++ CI workflow in the workspace repository (.github/workflows/cpp-ci.yml).
 # This file passes only what differs for Phosphor.
 #
-# phosphor-libs, phosphor-engine-libs, phosphor-components, and
-# phosphor-shader-packs come from the commits pinned in
+# phosphor-libs, phosphor-engine-libs, phosphor-mode-scrolling,
+# phosphor-components, and phosphor-shader-packs come from the commits pinned in
 # cmake/PhosphorCompositorDependencies.cmake. The Nix package builds
 # phosphor-libs as its own derivation, which the shared CI caches.
 
@@ -47,6 +47,7 @@ jobs:
         test -x result/bin/phosphorctl || { echo "::error::the package installed no phosphorctl binary"; exit 1; }
         test -e result/share/wayland-sessions/phosphor.desktop || { echo "::error::the package installed no wayland session desktop file"; exit 1; }
         test -d result/share/phosphor-works/shaders/animations || { echo "::error::the package installed no animation shader packs"; exit 1; }
+        test -f result/lib/phosphor-works/phosphor/plugins/placement-engine/scrolling.so || { echo "::error::the package installed no scrolling.so placement mode plugin"; exit 1; }
         test -f result/lib/qt-6/plugins/phosphor-works/control/phosphor.so || { echo "::error::the package installed no phosphor.so control module"; exit 1; }
         for plugin in placement.so placement-snapping.so placement-tiling.so placement-scrolling.so; do
           test ! -e "result/lib/qt-6/plugins/phosphor-works/control/$plugin" || { echo "::error::the package must not ship $plugin"; exit 1; }
