@@ -57,10 +57,10 @@ set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_SHA256 "caacf6e6bdaf16d09241051
 
 # The phosphor-mode-scrolling commit (LGPL-2.1-or-later, phosphorworks/phosphor-mode-scrolling)
 # whose PhosphorScrollModePlugin (scrolling.so) Phosphor embeds in-process.
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_VERSION "ae3ddda23df30a8a01d379bbe877ce99eacd26f9")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_URL "${PHOSPHOR_FORGE}/phosphor-mode-scrolling/archive/ae3ddda23df30a8a01d379bbe877ce99eacd26f9.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_FILE "phosphor-mode-scrolling-ae3ddda23df30a8a01d379bbe877ce99eacd26f9.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_SHA256 "4687e81ae83ea3a186445672feba5e1592f70e6fe2d142a4a1850b951d9953c8")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_VERSION "bb526f126deca9345030d98c07560c1ecb063cda")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_URL "${PHOSPHOR_FORGE}/phosphor-mode-scrolling/archive/bb526f126deca9345030d98c07560c1ecb063cda.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_FILE "phosphor-mode-scrolling-bb526f126deca9345030d98c07560c1ecb063cda.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_SHA256 "5fc281cf3c5dfad5955d441f47e15dc130b3383b5f5ca88dfa578a1919f28850")
 
 # The phosphor-components commit (LGPL-2.1-or-later, phosphorworks/phosphor-components)
 # whose Phosphor.Components QML module the in-process overlays render with.
