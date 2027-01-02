@@ -151,13 +151,17 @@ bool ConfigurationDomain::exportConfigToFile(const QString& destinationPath)
         return false;
     }
     QSaveFile out(dest);
+    const auto problem = [&out] {
+        return PhosphorConfigStore::writeProblem(
+            out, QCoreApplication::translate("phosphor", "The file cannot be written."));
+    };
     if (!out.open(QIODevice::WriteOnly)) {
-        Q_EMIT ioActionFinished(false, notExported(dest, out.errorString()));
+        Q_EMIT ioActionFinished(false, notExported(dest, problem()));
         return false;
     }
     const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
     if (out.write(payload) != payload.size() || !out.commit()) {
-        Q_EMIT ioActionFinished(false, notExported(dest, out.errorString()));
+        Q_EMIT ioActionFinished(false, notExported(dest, problem()));
         return false;
     }
     Q_EMIT ioActionFinished(true, QCoreApplication::translate("phosphor", "Exported configuration."));

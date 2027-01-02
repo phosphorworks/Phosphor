@@ -15,6 +15,8 @@ namespace PhosphorConfig {
 class JsonBackend;
 }
 
+class QSaveFile;
+
 namespace Phosphor::ControlModule {
 
 /**
@@ -38,6 +40,10 @@ public:
     [[nodiscard]] static QString defaultConfigPath();
 
     [[nodiscard]] QString configPath() const;
+
+    /// Why @p file was not written. @p cannotWrite replaces a reason of Qt that names the path. The log has that
+    /// reason.
+    [[nodiscard]] static QString writeProblem(const QSaveFile& file, const QString& cannotWrite);
 
     /// Reload and snapshot the JSON root. Returns false without modifying
     /// @p outRoot when the file exists but cannot be opened or parsed.
@@ -80,6 +86,10 @@ Q_SIGNALS:
     void fileWritten(const QString& section);
 
 private:
+    /// Why the file cannot be read, as a sentence for the user. @p reason is the text of the backend, with the path. It
+    /// goes into the log, because reload() does not log it.
+    [[nodiscard]] QString readProblem(const QString& reason) const;
+
     std::unique_ptr<PhosphorConfig::JsonBackend> m_ownedBackend;
     PhosphorConfig::JsonBackend* m_backend = nullptr;
 };
