@@ -737,6 +737,8 @@ private Q_SLOTS:
     void aMorphMovesWithTheStripOfItsWindow();
     void aWaitingWindowThatLeavesTheStripStaysInItsPicture_data();
     void aWaitingWindowThatLeavesTheStripStaysInItsPicture();
+    void aWindowThatDoesNotWaitDepartsFromWhereItIsShown_data();
+    void aWindowThatDoesNotWaitDepartsFromWhereItIsShown();
     void aResizeKeepsTheTilesInTheirStrip_data();
     void aResizeKeepsTheTilesInTheirStrip();
     void aPictureOfTheDesktopHasAWaitingWindowAtItsPlace_data();
@@ -2050,6 +2052,55 @@ void TestTouchpadGestures::aWaitingWindowThatLeavesTheStripStaysInItsPicture()
     comp.injectPointerMotionAbsolute(5010, frame.x + 180.0, frame.y + 160.0);
     comp.injectPointerFrame();
     QVERIFY(!placeOf(dragged).id.output.isValid());
+}
+
+void TestTouchpadGestures::aWindowThatDoesNotWaitDepartsFromWhereItIsShown_data()
+{
+    QTest::addColumn<bool>("isLeaving");
+    QTest::addColumn<bool>("isFloating");
+    QTest::newRow("to another output") << true << false;
+    QTest::newRow("as a float") << true << true;
+    QTest::newRow("in its strip") << false << false;
+}
+
+/// The clients answered, and the strip still scrolls. A window that gets a new place starts its morph where it is
+/// shown.
+void TestTouchpadGestures::aWindowThatDoesNotWaitDepartsFromWhereItIsShown()
+{
+    QFETCH(const bool, isLeaving);
+    QFETCH(const bool, isFloating);
+    StripScene scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/false)) {
+        QSKIP("Vulkan device unavailable in test environment");
+    }
+    QVERIFY(scene.start());
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.scroll());
+    scene.advance(60);
+    QVERIFY(scene.answer());
+    scene.advance(0);
+    const ViewId view = scene.views[1];
+    QVERIFY(!comp.layoutTransactions().entryFor(view));
+    const double offset = scene.controller->motionRuntime()->stripOffset({.output = scene.output});
+    QVERIFY(offset > 50.0 && offset < 550.0);
+    const auto shift = static_cast<int>(std::lround(offset));
+    const RectI old = comp.views().hot(view)->geometry;
+    const std::optional<QPoint> before = scene.drawnAt(view);
+    QCOMPARE(before, std::optional(QPoint(old.x + shift, old.y)));
+    if (isFloating) {
+        comp.views().hot(view)->floating = true;
+        QVERIFY(comp.setViewGeometry(view, old.translated(0, 40)));
+        QVERIFY(!comp.views().hot(view)->strip.id.output.isValid());
+    } else if (isLeaving) {
+        QVERIFY(comp.moveViewToOutput(view, scene.other));
+    } else {
+        // The strip moves the morph too, so its path has no offset.
+        QVERIFY(comp.setViewGeometry(view, old.translated(0, 40)));
+        QCOMPARE(comp.views().hot(view)->strip.id, StripId{.output = scene.output});
+    }
+    const LayoutCrossfadeState* const morph = comp.activeLayoutCrossfadeForView(view);
+    QVERIFY(morph);
+    QCOMPARE(QPoint(morph->fromRect.x + (isLeaving ? 0 : shift), morph->fromRect.y), *before);
 }
 
 void TestTouchpadGestures::aResizeKeepsTheTilesInTheirStrip_data()

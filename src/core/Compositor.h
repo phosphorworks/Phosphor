@@ -4748,8 +4748,7 @@ private:
     /// setViewGeometry() for a view that moves to another output. An open layout of the old output lets the view go.
     bool setGeometryOnNewOutput(ViewId viewId, const RectI& geometry);
     bool setViewGeometryImpl(ViewId viewId, const RectI& geometry, bool interactive, bool forceConfigure,
-                             bool skipAnimation, OutputId layoutOutput, bool* outputStateNotified = nullptr,
-                             const std::array<std::int32_t, 2>& shownBy = {});
+                             bool skipAnimation, OutputId layoutOutput, bool* outputStateNotified = nullptr);
     /// Moves a view, and the places that its states go back to, from an output that is gone to the output it has now.
     /// A place that another output shows stays, unless @p onlyNewOutput.
     void bringViewFromRemovedOutput(ViewId viewId, const RectI& removedGeometry, bool onlyNewOutput);
