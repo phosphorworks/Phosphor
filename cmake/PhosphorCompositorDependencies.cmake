@@ -2,27 +2,28 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # What Phosphor builds from that is not in this repository: the phosphor-libs,
-# phosphor-engine-libs, phosphor-components, and phosphor-shader-packs commits
-# and the branding release it builds against, pinned to their archives by
-# version, URL and SHA-256.
+# phosphor-engine-libs, phosphor-mode-scrolling, phosphor-components, and
+# phosphor-shader-packs commits and the branding release it builds against,
+# pinned to their archives by version, URL and SHA-256.
 #
 # In the workspace superbuild (or when an outer project already added
-# phosphor-libs, phosphor-engine-libs, phosphor-components, and
-# phosphor-shader-packs), their targets already exist and this module reuses
-# them without fetching anything.
+# phosphor-libs, phosphor-engine-libs, phosphor-mode-scrolling,
+# phosphor-components, and phosphor-shader-packs), their targets already exist
+# and this module reuses them without fetching anything.
 #
 # How each dependency is obtained otherwise, in order:
 #
 #   1. PHOSPHOR_DEPS_ARCHIVES names a directory holding the pinned archives
 #      under their FILE names. Checked against SHA-256 and extracted without
 #      network access or CPM.
-#   2. PHOSPHOR_LIBS_GIT_REF names a branch, tag or commit for CPM to clone
-#      phosphor-libs from.
+#   2. PHOSPHOR_LIBS_GIT_REF or PHOSPHOR_MODE_SCROLLING_GIT_REF names a branch,
+#      tag or commit for CPM to clone that repository from.
 #   3. Otherwise CPM.cmake (pinned by hash) downloads the pinned archive into
 #      CPM_SOURCE_CACHE (.cache/cpm at this repository's root by default).
 #
 # CPM's own override applies to 2 and 3: -DCPM_phosphor-libs_SOURCE=<dir>,
 # -DCPM_phosphor-engine-libs_SOURCE=<dir>,
+# -DCPM_phosphor-mode-scrolling_SOURCE=<dir>,
 # -DCPM_phosphor-components_SOURCE=<dir>, and
 # -DCPM_phosphor-shader-packs_SOURCE=<dir> build against local sibling
 # checkouts.
@@ -38,7 +39,7 @@ if(NOT PHOSPHOR_FORGE)
 endif()
 
 # ─── Pins ────────────────────────────────────────────────────────────────────
-set(PHOSPHOR_COMPOSITOR_DEPS phosphor-libs phosphor-engine-libs phosphor-components phosphor-shader-packs branding)
+set(PHOSPHOR_COMPOSITOR_DEPS phosphor-libs phosphor-engine-libs phosphor-mode-scrolling phosphor-components phosphor-shader-packs branding)
 
 # The phosphor-libs commit (LGPL-2.1-or-later, phosphorworks/phosphor-libs)
 # Phosphor builds against. A commit, not a release, so VERSION is the hash.
@@ -49,10 +50,17 @@ set(PHOSPHOR_COMPOSITOR_DEP_phosphor-libs_SHA256 "7594934f61f3f002ea8ee2f7402eee
 
 # The phosphor-engine-libs commit (LGPL-2.1-or-later, phosphorworks/phosphor-engine-libs)
 # whose placement engines and EngineRuntime Phosphor embeds in-process.
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_VERSION "e990e94732a0e318527a10d0875e5ac85e0f8381")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_URL "${PHOSPHOR_FORGE}/phosphor-engine-libs/archive/e990e94732a0e318527a10d0875e5ac85e0f8381.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_FILE "phosphor-engine-libs-e990e94732a0e318527a10d0875e5ac85e0f8381.tar.gz")
-set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_SHA256 "888dcf78d9143e4df984130fbd1c7e12c00250f5ace87004ca9d35d395e7a5d1")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_VERSION "ea17677a164db0e78291e3b2d72880de11dfcade")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_URL "${PHOSPHOR_FORGE}/phosphor-engine-libs/archive/ea17677a164db0e78291e3b2d72880de11dfcade.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_FILE "phosphor-engine-libs-ea17677a164db0e78291e3b2d72880de11dfcade.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-engine-libs_SHA256 "caacf6e6bdaf16d09241051817aa3206edf1a293e2c2a93dae742220e67c8bcf")
+
+# The phosphor-mode-scrolling commit (LGPL-2.1-or-later, phosphorworks/phosphor-mode-scrolling)
+# whose PhosphorScrollModePlugin (scrolling.so) Phosphor embeds in-process.
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_VERSION "ae3ddda23df30a8a01d379bbe877ce99eacd26f9")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_URL "${PHOSPHOR_FORGE}/phosphor-mode-scrolling/archive/ae3ddda23df30a8a01d379bbe877ce99eacd26f9.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_FILE "phosphor-mode-scrolling-ae3ddda23df30a8a01d379bbe877ce99eacd26f9.tar.gz")
+set(PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_SHA256 "4687e81ae83ea3a186445672feba5e1592f70e6fe2d142a4a1850b951d9953c8")
 
 # The phosphor-components commit (LGPL-2.1-or-later, phosphorworks/phosphor-components)
 # whose Phosphor.Components QML module the in-process overlays render with.
@@ -183,6 +191,8 @@ set(PHOSPHOR_DEPS_ARCHIVES "" CACHE PATH
     "Directory holding the pinned dependency archives, for an offline build. Empty: download with CPM")
 set(PHOSPHOR_LIBS_GIT_REF "" CACHE STRING
     "Build phosphor-libs from this git branch, tag or commit instead of the pinned archive.")
+set(PHOSPHOR_MODE_SCROLLING_GIT_REF "" CACHE STRING
+    "Build phosphor-mode-scrolling from this git branch, tag or commit instead of the pinned archive.")
 
 if(NOT PHOSPHOR_DEPS_ARCHIVES AND NOT COMMAND CPMAddPackage)
     if(NOT DEFINED CPM_SOURCE_CACHE AND NOT DEFINED ENV{CPM_SOURCE_CACHE})
@@ -311,6 +321,37 @@ macro(phosphor_compositor_add_phosphor_engine_libs)
            OR NOT TARGET PhosphorEngineRules::PhosphorEngineRules
            OR NOT TARGET PhosphorPlacementIpcHost::PhosphorPlacementIpcHost)
             message(FATAL_ERROR "phosphor-engine-libs did not define PhosphorEngineRuntime/Rules/PlacementIpcHost targets")
+        endif()
+    endif()
+endmacro()
+
+macro(phosphor_compositor_add_phosphor_mode_scrolling)
+    if(TARGET PhosphorScrollModePlugin)
+        # Already added by the workspace superbuild or an outer project.
+    else()
+        if(NOT TARGET PhosphorEngineRuntime::PhosphorEngineRuntime)
+            message(FATAL_ERROR "phosphor_compositor_add_phosphor_mode_scrolling() requires phosphor-engine-libs first")
+        endif()
+        if(PROJECT_IS_TOP_LEVEL AND NOT DEFINED PHOSPHOR_MODE_SCROLLING_BUILD_SETTINGS)
+            set(PHOSPHOR_MODE_SCROLLING_BUILD_SETTINGS OFF CACHE BOOL
+                "Build the placement-scrolling settings control module")
+        endif()
+        if(PHOSPHOR_DEPS_ARCHIVES)
+            phosphor_compositor_fetch_dependency(phosphor-mode-scrolling)
+            set(phosphor-mode-scrolling_BINARY_DIR "${CMAKE_BINARY_DIR}/_deps/phosphor-mode-scrolling-build")
+            add_subdirectory("${phosphor-mode-scrolling_SOURCE_DIR}" "${phosphor-mode-scrolling_BINARY_DIR}")
+        elseif(PHOSPHOR_MODE_SCROLLING_GIT_REF)
+            CPMAddPackage(NAME phosphor-mode-scrolling
+                          GIT_REPOSITORY "${PHOSPHOR_FORGE}/phosphor-mode-scrolling.git"
+                          GIT_TAG "${PHOSPHOR_MODE_SCROLLING_GIT_REF}"
+                          GIT_SHALLOW NO)
+        else()
+            CPMAddPackage(NAME phosphor-mode-scrolling
+                          URL "${PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_URL}"
+                          URL_HASH SHA256=${PHOSPHOR_COMPOSITOR_DEP_phosphor-mode-scrolling_SHA256})
+        endif()
+        if(NOT TARGET PhosphorScrollModePlugin)
+            message(FATAL_ERROR "phosphor-mode-scrolling did not define PhosphorScrollModePlugin")
         endif()
     endif()
 endmacro()
