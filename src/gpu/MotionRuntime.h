@@ -310,6 +310,7 @@ private:
         bool liveLeg = false;
         bool fading = false;
         bool pushedToCompositor = false;
+        bool isShownAtRest = false; ///< The state that the compositor has is that of a strip that stands still.
     };
 
     std::unique_ptr<OutputClock> m_fallbackClock;
@@ -320,6 +321,8 @@ private:
     /// Gives the compositor the present state of a strip.
     void showStrip(Compositor& compositor, const StripId& strip, StripEntry& entry, double offsetPx, double velocityPx);
     void hideStrip(const StripId& strip, StripEntry& entry);
+    /// The same after the layout scrolled, so that no one sees the new layout with the old offset.
+    void showLeg(const StripId& strip, StripEntry& entry);
 
     std::unordered_map<StripId, StripEntry, StripIdHash> m_stripEntries;
     std::uint64_t m_stripSeedCounter = 1;

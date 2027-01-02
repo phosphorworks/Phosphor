@@ -560,8 +560,6 @@ struct LayoutCrossfadeState
     bool shareGlides = false; ///< The share follows glideProgress, and not progress.
     /// How far the layout keeps the target from the place that the strip of the view has for it. Zero in view.
     std::array<std::int32_t, 2> parkedBy{};
-    /// How far the strip moved the view since the path moved with it. See moveWithStrip().
-    std::array<std::int32_t, 2> scrolledBy{};
     /// How far the end of the path was from a new target when the target changed: x, y, width and height. This part
     /// goes away with glideProgress. The progress of the path stays, so no pack sees a jump, whatever its curve is.
     std::array<double, 4> glideOffset{};
@@ -608,9 +606,12 @@ struct LayoutCrossfadeState
     /// Moves the target to @p target. The path ends where it ended before, until the glide moves its end.
     void glideTo(const RectI& target) noexcept;
 
-    /// Moves the path with the strip of the view, whose target is now @p parked from its place in the strip.
-    /// The path keeps its place in the strip, also when the layout puts a column out of view or brings it back.
-    void moveWithStrip(const std::array<std::int32_t, 2>& parked) noexcept;
+    /// Moves the path, and not what is left of a glide.
+    void moveBy(std::int32_t x, std::int32_t y) noexcept;
+
+    /// The target is now @p parked from its place in the strip of the view. The path keeps its place in the strip, when
+    /// the layout puts a column out of view or brings it back.
+    void parkBy(const std::array<std::int32_t, 2>& parked) noexcept;
 
     /// Applies the evaluated progress of the glide.
     void applyGlide(float evaluatedProgress, bool stillActive) noexcept;
@@ -843,6 +844,29 @@ struct StripId
     [[nodiscard]] bool operator==(const StripId&) const noexcept = default;
 };
 
+/// The scrolled strip that has a view. A layout has the whole scroll of its strip at once, and a view gets its geometry
+/// only when the clients answered. The picture of the strip shows the view further by the scroll that is left.
+struct StripPlace
+{
+    StripId id; ///< The strip whose layout gave the geometry. It has no output when something else gave it.
+    std::array<std::int32_t, 2> scrolled{}; ///< How far the strips of the view scrolled while they had it
+    std::array<std::int32_t, 2> taken{}; ///< The part of it that the geometry of the view has
+
+    [[nodiscard]] std::array<std::int32_t, 2> left() const noexcept
+    {
+        return {scrolled[0] - taken[0], scrolled[1] - taken[1]};
+    }
+
+    /// The place after something gave the view a geometry in @p strip that has the scroll up to @p upTo.
+    [[nodiscard]] StripPlace after(const StripId& strip, const std::array<std::int32_t, 2>& upTo) const noexcept
+    {
+        // Another strip did not scroll since then.
+        return {.id = strip, .scrolled = scrolled, .taken = strip == id ? upTo : scrolled};
+    }
+
+    [[nodiscard]] bool operator==(const StripPlace&) const noexcept = default;
+};
+
 /// The scrolling visual state of one strip, consumed by Renderer and AnimationPackController.
 struct StripScrollState
 {
@@ -857,6 +881,13 @@ struct StripScrollState
     std::int32_t frameCounter = 0;
     bool verticalAxis = false; ///< false = horizontal (1,0), true = vertical (0,1)
     bool active = false;
+
+    /// How far the strip is from its place at rest, in whole logical pixels.
+    [[nodiscard]] std::array<std::int32_t, 2> shift() const noexcept
+    {
+        const auto offset = static_cast<std::int32_t>(std::lround(offsetLogicalPx));
+        return verticalAxis ? std::array{0, offset} : std::array{offset, 0};
+    }
 };
 
 /// Per-namespace rule controlling wlr-layer-shell surface presentation in workspace overview (workspace#151).

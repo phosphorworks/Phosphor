@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <core/Effects.h>
 #include <core/Handle.h>
 #include <core/RectRegion.h>
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -29,6 +31,8 @@ struct LayoutTransactionTarget
     /// or else the output of the view. A scrolled strip keeps columns outside its output, so their area does not
     /// tell whose they are.
     OutputId output{};
+    std::uint32_t part = 0; ///< See StripId::part
+    bool isInStrip = false; ///< The target is a place in the scrolled strip of that part
 };
 
 /// Active per-window tracking entry inside a running layout transaction.
@@ -48,6 +52,8 @@ struct LayoutTransactionEntry
     bool isResizeStep = false; ///< See LayoutTransactionTarget::resizing
     RectI placeFrame{}; ///< See LayoutTransactionTarget::placeFrame
     OutputId output{}; ///< The output whose layout gave the target
+    StripId strip; ///< The strip that has the target. It has no output when none has it.
+    std::array<std::int32_t, 2> scrolled{}; ///< StripPlace::scrolled of the view when it got the target
     bool isOutOfView = false; ///< The view did not show when it got the target, apart from a minimize
 };
 
@@ -151,6 +157,9 @@ public:
     [[nodiscard]] bool isActive(std::uint64_t id) const noexcept;
     /// True while a transaction has a target on @p output, for a workspace in view.
     [[nodiscard]] bool hasTransactionOn(OutputId output) const noexcept;
+    /// The strips that scrolled a view in view that waits. The picture of such a strip has to stay, also when the strip
+    /// stands still.
+    [[nodiscard]] std::vector<StripId> waitingStrips(const Compositor& compositor) const;
     /// The waiting target of @p view, or null. The next call that changes a transaction invalidates it.
     [[nodiscard]] const LayoutTransactionEntry* entryFor(ViewId view) const noexcept;
 

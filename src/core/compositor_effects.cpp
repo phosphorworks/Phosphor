@@ -1007,6 +1007,7 @@ bool Compositor::advanceEffects(std::uint64_t nowNs)
     PHOSPHOR_ZONE_SCOPED_N("Compositor::advanceEffects");
     tickMotionClocks(nowNs);
     advanceInputTimers(nowNs);
+    settleStripPlaces();
     if (m_motionHooks.onAdvanceStripAnimations) {
         m_motionHooks.onAdvanceStripAnimations(m_motionHooks.userData, nowNs);
     }
@@ -1435,12 +1436,14 @@ void Compositor::startViewFocusAnimation(ViewId viewId, std::uint32_t durationMs
     }
 }
 
-void Compositor::startLayoutCrossfadeIfEligible(ViewId viewId, const RectI& oldGeom, const RectI& newGeom)
+void Compositor::startLayoutCrossfadeIfEligible(ViewId viewId, const RectI& oldGeom, const RectI& newGeom,
+                                                const std::array<std::int32_t, 2>& shownBy)
 {
-    startGeometryMorph(viewId, oldGeom, newGeom, LayoutCrossfadeKind::LayoutSwitch);
+    startGeometryMorph(viewId, oldGeom, newGeom, LayoutCrossfadeKind::LayoutSwitch, shownBy);
 }
 
-void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const RectI& newGeom, LayoutCrossfadeKind kind)
+void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const RectI& newGeom, LayoutCrossfadeKind kind,
+                                    const std::array<std::int32_t, 2>& shownBy)
 {
     if (!m_effectsConfig.animationsEnabled || m_effectsConfig.layoutTransitionMs == 0) {
         return;
@@ -1469,16 +1472,18 @@ void Compositor::startGeometryMorph(ViewId viewId, const RectI& oldGeom, const R
     std::optional<LayoutCrossfadeState> replaced = running ? std::optional(*running) : std::nullopt;
     // A window that the layout keeps out of view departs from its place in the strip, or goes there.
     const auto parkedAt = [&](const RectI& geometry) {
-        return parkedOffset(viewId, vh->output, contentToFrameGeometry(viewId, geometry));
+        return parkedOffset(viewId, vh->output, contentToFrameGeometry(viewId, geometry))
+            .value_or(std::array<std::int32_t, 2>{});
     };
     const std::array<std::int32_t, 2> parkedAfter = parkedAt(newGeom);
     RectI departure;
     if (replaced) {
-        replaced->moveWithStrip(parkedAfter);
+        replaced->parkBy(parkedAfter);
         departure = replaced->interpolatedRect();
     } else {
         const std::array<std::int32_t, 2> parkedBefore = parkedAt(oldGeom);
-        departure = oldGeom.translated(parkedAfter[0] - parkedBefore[0], parkedAfter[1] - parkedBefore[1]);
+        departure = oldGeom.translated(parkedAfter[0] - parkedBefore[0] + shownBy[0],
+                                       parkedAfter[1] - parkedBefore[1] + shownBy[1]);
     }
     // The crop shows this part of the content now. The snapshot has to hold the same part.
     const RectI cropShown = contentClip(*vh);
@@ -1687,7 +1692,9 @@ void Compositor::followMorphTarget(LayoutCrossfadeState& cf, const ViewHot& vh)
     }
     // A window that waits for a layout is still at its place from before the scroll.
     if (!m_layoutTransactions.entryFor(cf.view)) {
-        cf.moveWithStrip(parkedOffset(cf.view, vh.output, viewFrameGeometry(cf.view)));
+        // The strip of a workspace that does not show has no places. The path then stays where the layout has the
+        // window.
+        cf.parkBy(parkedOffset(cf.view, vh.output, viewFrameGeometry(cf.view)).value_or(cf.parkedBy));
     }
     RectI target = vh.geometry;
     // A client that still has to answer can commit any size that it had to have before. The window goes on to the size
@@ -1730,31 +1737,108 @@ bool Compositor::isOutOfView(const RectI& frame) const noexcept
     });
 }
 
-std::array<std::int32_t, 2> Compositor::parkedOffset(ViewId viewId, OutputId output, const RectI& frame) const
+std::optional<std::array<std::int32_t, 2>> Compositor::parkedOffset(ViewId viewId, OutputId output,
+                                                                    const RectI& frame) const
 {
+    using Offset = std::array<std::int32_t, 2>;
     if (!isOutOfView(frame)) {
-        return {};
+        return Offset{};
     }
     const std::vector<OverviewStripPlace> places = stripPlacesOn(output);
     const auto place = std::ranges::find(places, viewId, &OverviewStripPlace::view);
-    if (place == places.end() || place->overflows) {
-        return {};
+    if (place == places.end()) {
+        return std::nullopt;
     }
-    return {frame.x - place->x, frame.y - place->y};
+    return place->overflows ? Offset{} : Offset{frame.x - place->x, frame.y - place->y};
 }
 
-void Compositor::scrollMorphs(const StripId& strip, std::int32_t x, std::int32_t y)
+std::array<std::int32_t, 2> Compositor::stripShift(ViewId viewId, const ViewHot& vh) const noexcept
 {
-    if (m_layoutCrossfades.empty()) {
+    const std::array<std::int32_t, 2> left = vh.strip.left();
+    // The picture shows the strip of the workspace that shows.
+    const StripScrollState* const strip =
+        isViewOfShownWorkspace(shownTabFor(viewId)) ? activeStripScroll(vh.strip.id) : nullptr;
+    const std::array<std::int32_t, 2> offset = strip ? strip->shift() : std::array<std::int32_t, 2>{};
+    return {offset[0] + left[0], offset[1] + left[1]};
+}
+
+std::optional<std::array<std::int32_t, 2>> Compositor::restShift(ViewId viewId, OutputId output) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    if (!vh || !m_layoutTransactions.entryFor(viewId)) {
+        return std::nullopt;
+    }
+    // A window that comes into a strip is at its own place until then.
+    return vh->strip.id.output == output ? vh->strip.left() : std::array<std::int32_t, 2>{};
+}
+
+std::optional<std::array<std::int32_t, 2>> Compositor::waitingShift(ViewId viewId, OutputId output) const noexcept
+{
+    const ViewHot* const vh = m_views.hot(viewId);
+    std::optional<std::array<std::int32_t, 2>> shift = restShift(viewId, output);
+    if (shift && vh->strip.id.output == output) {
+        const std::array<std::int32_t, 2> moving = stripShift(viewId, *vh);
+        const std::array<std::int32_t, 2> left = vh->strip.left();
+        (*shift)[0] += moving[0] - left[0];
+        (*shift)[1] += moving[1] - left[1];
+    }
+    return shift;
+}
+
+void Compositor::appendWindowAtRest(const OutputHot& oh, double scale, ViewId viewId,
+                                    std::pmr::vector<DrawListEntry>& scratch, OffscreenPassPlan& pass) const
+{
+    const auto [x, y] = restShift(viewId, pass.output).value_or(std::array<std::int32_t, 2>{});
+    if (x != 0 || y != 0) {
+        pass.stripShifts.push_back({.view = viewId, .x = x, .y = y});
+    }
+    appendWindowDraws(oh, scale, *m_views.hot(viewId), x, y, scratch, drawListsOf(pass), WindowPicture::MovingDesktop);
+}
+
+void Compositor::scrollStrip(const StripId& strip, std::int32_t x, std::int32_t y)
+{
+    for (const ViewId viewId : m_stackingOrder) {
+        ViewHot* const vh = m_views.hot(viewId);
+        // A workspace that does not show has a strip of its own.
+        if (vh && vh->strip.id == strip && isViewOfShownWorkspace(shownTabFor(viewId))) {
+            vh->strip.scrolled[0] += x;
+            vh->strip.scrolled[1] += y;
+        }
+    }
+}
+
+void Compositor::setStripPlace(ViewId viewId, const StripPlace& place)
+{
+    ViewHot* const vh = m_views.hot(viewId);
+    if (!vh) {
         return;
     }
-    const std::vector<OverviewStripPlace> places = stripPlacesOn(strip.output);
-    for (LayoutCrossfadeState& cf : m_layoutCrossfades) {
-        const auto place = std::ranges::find(places, cf.view, &OverviewStripPlace::view);
-        if (place != places.end() && place->part == strip.part) {
-            cf.scrolledBy[0] += x;
-            cf.scrolledBy[1] += y;
+    const std::array<std::int32_t, 2> before = stripShift(viewId, *vh);
+    vh->strip = place;
+    const std::array<std::int32_t, 2> after = stripShift(viewId, *vh);
+    const auto morph = std::ranges::find(m_layoutCrossfades, viewId, &LayoutCrossfadeState::view);
+    if (morph != m_layoutCrossfades.end()) {
+        morph->moveBy(before[0] - after[0], before[1] - after[1]);
+    }
+}
+
+void Compositor::takeStripPlace(const LayoutTransactionEntry& entry)
+{
+    if (const ViewHot* const vh = m_views.hot(entry.view)) {
+        setStripPlace(entry.view, vh->strip.after(entry.strip, entry.scrolled));
+    }
+}
+
+void Compositor::settleStripPlaces()
+{
+    for (const ViewId viewId : m_stackingOrder) {
+        const ViewHot* const vh = m_views.hot(viewId);
+        if (!vh || !vh->strip.id.output.isValid()
+            || (!vh->floating && vh->strip.left() == std::array<std::int32_t, 2>{})
+            || m_layoutTransactions.entryFor(viewId)) {
+            continue;
         }
+        setStripPlace(viewId, vh->strip.after(vh->floating ? StripId{} : vh->strip.id, vh->strip.scrolled));
     }
 }
 
@@ -6543,8 +6627,7 @@ void Compositor::buildWorkspaceStreamPlan(OutputId outputId, FrameArena& arena, 
                     continue;
                 }
             }
-            appendWindowDraws(*oh, effScale, *vh, 0, 0, childScratch, drawListsOf(offPass),
-                              WindowPicture::MovingDesktop);
+            appendWindowAtRest(*oh, effScale, vid, childScratch, offPass);
         }
         outPlan.offscreenPasses.push_back(std::move(offPass));
         return targetId;
@@ -7103,8 +7186,7 @@ void Compositor::buildDesktopPeekPlan(OutputId outputId, FrameArena& arena, Fram
                     continue;
                 }
             }
-            appendWindowDraws(*oh, oh->fractionalScale, *vh, 0, 0, childEntries, drawListsOf(windowsPass),
-                              WindowPicture::MovingDesktop);
+            appendWindowAtRest(*oh, oh->fractionalScale, vid, childEntries, windowsPass);
         }
         outPlan.offscreenPasses.push_back(std::move(windowsPass));
     }
@@ -7263,8 +7345,7 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
         return activeStripScroll({outputId, place ? place->part : 0});
     };
     const auto shiftOf = [](const StripScrollState* strip) {
-        const auto offset = strip ? static_cast<std::int32_t>(std::lround(strip->offsetLogicalPx)) : 0;
-        return strip && strip->verticalAxis ? std::pair{0, offset} : std::pair{offset, 0};
+        return strip ? strip->shift() : std::array<std::int32_t, 2>{};
     };
     // At rest the layout keeps a column in its part. On the way it can be over the part beside it.
     const auto partOfColumn = [&](ViewId view, const ViewHot& window) {
@@ -7310,6 +7391,12 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
             }
         } else {
             area = partOfColumn(vid, *vh);
+            // The picture has the scroll already, and a window that waits for its client has its old place.
+            // Its target can be out of the strip.
+            if (const auto waiting = waitingShift(vid, outputId)) {
+                x = (*waiting)[0];
+                y = (*waiting)[1];
+            }
         }
         if (x != wholeX || y != wholeY) {
             stripPass.stripShifts.push_back({.view = vid, .x = x - wholeX, .y = y - wholeY});
@@ -7357,7 +7444,12 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
                 continue;
             }
         }
-        appendWindowDraws(*oh, oh->fractionalScale, *vh, 0, 0, childEntries, drawListsOf(outPass),
+        // A window that starts to float stays where the strip showed it, until its client answers.
+        const auto [x, y] = waitingShift(vid, outputId).value_or(std::array<std::int32_t, 2>{});
+        if (x != 0 || y != 0) {
+            outPass.stripShifts.push_back({.view = vid, .x = x, .y = y});
+        }
+        appendWindowDraws(*oh, oh->fractionalScale, *vh, x, y, childEntries, drawListsOf(outPass),
                           WindowPicture::MovingDesktop);
     }
     // The pass keeps its picture, which the blur behind a floating window reads.
@@ -7365,8 +7457,8 @@ void Compositor::buildStripScrollPlan(OutputId outputId, FrameArena& arena, Fram
         return item.op == DrawOpKind::BlurBackdrop && !item.blur.optimizedStaticBackdrop;
     });
     if (const ViewHot* const target = m_views.hot(m_interactiveGrab.tabDropTarget)) {
-        const auto [x, y] =
-            target->floating ? std::pair{0, 0} : shiftOf(stripOf(placeOf(m_interactiveGrab.tabDropTarget)));
+        const auto [x, y] = target->floating ? std::array<std::int32_t, 2>{}
+                                             : shiftOf(stripOf(placeOf(m_interactiveGrab.tabDropTarget)));
         appendTabDropTargetDraw(*oh, x, y, outPass.draws,
                                 target->floating ? RectI{} : partOfColumn(m_interactiveGrab.tabDropTarget, *target));
     }

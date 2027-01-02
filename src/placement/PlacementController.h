@@ -469,6 +469,11 @@ public:
     /// The target of a window that the tiling engine places. A maximized window covers the output of its tile, and
     /// takes the tile when it leaves the state.
     [[nodiscard]] LayoutTransactionTarget layoutTarget(ViewId id, RectI frame, const QString& screenId, bool resizing);
+    /// layoutTarget() for a tile of the layout on @p screenId.
+    [[nodiscard]] LayoutTransactionTarget tileTarget(ViewId id, const RectI& frame, const QString& screenId);
+    /// layoutTarget() for a tile that a resize on @p output moves. The engine tells the part that has the tile, because
+    /// a tile can go past the edge of its part in a resize.
+    [[nodiscard]] LayoutTransactionTarget resizeTarget(ViewId id, const RectI& frame, OutputId output, bool resizing);
     /// A view when a resize starts.
     struct PreResizeView
     {
