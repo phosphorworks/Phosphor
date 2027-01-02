@@ -3,6 +3,7 @@
 
 #include "SessionLockClients.h"
 
+#include <memory>
 #include <utility>
 
 using namespace Phosphor;
@@ -39,6 +40,19 @@ bool run(Session& s, const char* action)
     s.comp.applyCommits();
     s.pump();
     return changed.value_or(false);
+}
+
+/// A question of the desktop, which covers the screen. It takes the keyboard, and then it is on demand if @p released.
+std::unique_ptr<Desktop> ask(Session& s, bool released)
+{
+    auto question = std::make_unique<Desktop>(s, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY);
+    question->setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+    s.pump();
+    if (released) {
+        question->takeKeyboardOnDemand();
+        s.pump();
+    }
+    return question;
 }
 
 void setPolicy(Session& s, FocusPolicy policy, std::uint32_t delayMs = 0)
@@ -701,6 +715,614 @@ private Q_SLOTS:
         QVERIFY(run(s, "focus-desktop"));
         QVERIFY(!run(s, "focus-desktop"));
         QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+    }
+
+    /// A question of the desktop, or a launcher, takes the keyboard. After it, the user works on the desktop again.
+    void theDesktopGetsTheKeyboardBack_data()
+    {
+        QTest::addColumn<bool>("exclusive");
+        QTest::addColumn<bool>("released");
+        QTest::addColumn<bool>("hasWindow");
+        for (const bool hasWindow : {false, true}) {
+            const char* const where = hasWindow ? "a window" : "no window";
+            QTest::addRow("exclusive, %s", where) << true << false << hasWindow;
+            QTest::addRow("exclusive at first, %s", where) << true << true << hasWindow;
+            QTest::addRow("clicked, %s", where) << false << false << hasWindow;
+        }
+    }
+    void theDesktopGetsTheKeyboardBack()
+    {
+        QFETCH(const bool, exclusive);
+        QFETCH(const bool, released);
+        QFETCH(const bool, hasWindow);
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        if (!hasWindow) {
+            QVERIFY(s.comp.setViewMinimized(s.oldView, true));
+            s.pump();
+        }
+        QVERIFY(run(s, "focus-desktop"));
+        {
+            Desktop question(s, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY);
+            if (exclusive) {
+                question.setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+                s.pump();
+            } else {
+                clickOnDesktop(s);
+            }
+            QCOMPARE(s.comp.input().keyboardFocus(), question.id);
+            if (released) {
+                question.takeKeyboardOnDemand();
+                s.pump();
+                QCOMPARE(s.comp.input().keyboardFocus(), question.id);
+            }
+        }
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+    }
+
+    /// The next question has a surface of its own, and the first one goes away after it came.
+    void theDesktopGetsTheKeyboardBackAfterTwoQuestions()
+    {
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        QVERIFY(run(s, "focus-desktop"));
+        auto first = ask(s, /*released=*/false);
+        const auto second = ask(s, /*released=*/false);
+        QCOMPARE(s.comp.input().keyboardFocus(), second->id);
+        first.reset();
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), second->id);
+        second->setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+    }
+
+    /// The user went to a window since then, with a click or from a launcher that still had the keyboard.
+    void aWindowThatTheUserChoseKeepsTheKeyboard_data()
+    {
+        QTest::addColumn<bool>("released");
+        QTest::newRow("from a launcher") << false;
+        QTest::newRow("beside a question") << true;
+    }
+    void aWindowThatTheUserChoseKeepsTheKeyboard()
+    {
+        QFETCH(const bool, released);
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        QVERIFY(run(s, "focus-desktop"));
+        {
+            Desktop launcher(s, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY);
+            launcher.setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+            s.pump();
+            if (released) {
+                launcher.takeKeyboardOnDemand();
+                s.pump();
+            }
+            s.comp.focusView(s.oldView);
+            QCOMPARE(s.comp.input().keyboardFocus(), released ? s.surfaceOf(s.oldView) : launcher.id);
+        }
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), s.surfaceOf(s.oldView));
+    }
+
+    /// The session locks while a question of the desktop is open. Lambent hides the question during the lock.
+    void theDesktopGetsTheKeyboardBackAfterALock_data()
+    {
+        QTest::addColumn<bool>("hides");
+        QTest::addColumn<bool>("released");
+        for (const bool hides : {false, true}) {
+            for (const bool released : {false, true}) {
+                QTest::addRow("%s, %s", hides ? "the question hides" : "the question stays",
+                              released ? "on demand" : "exclusive")
+                    << hides << released;
+            }
+        }
+    }
+    void theDesktopGetsTheKeyboardBackAfterALock()
+    {
+        QFETCH(const bool, hides);
+        QFETCH(const bool, released);
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        QVERIFY(run(s, "focus-desktop"));
+        auto question = ask(s, released);
+        QCOMPARE(s.comp.input().keyboardFocus(), question->id);
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        QVERIFY(s.comp.input().keyboardFocus() != question->id);
+        if (hides) {
+            question.reset();
+            s.pump();
+        }
+        lock.unlock(s.comp);
+        s.pump();
+        if (hides) {
+            QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+            question = ask(s, released);
+        }
+        QCOMPARE(s.comp.input().keyboardFocus(), question->id);
+        question.reset();
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+    }
+
+    /// The user goes from the question to the desktop of another monitor.
+    void theLastDesktopGetsTheKeyboardBack()
+    {
+        Session s;
+        QVERIFY(s.init(2));
+        const Desktop left(s, Background, 0);
+        const Desktop right(s, Background, 1);
+        QVERIFY(run(s, "focus-desktop"));
+        QCOMPARE(s.comp.input().keyboardFocus(), left.id);
+        auto question = ask(s, /*released=*/true);
+        clickOnDesktop(s, 1900.0);
+        QCOMPARE(s.comp.input().keyboardFocus(), right.id);
+        clickOnDesktop(s);
+        QCOMPARE(s.comp.input().keyboardFocus(), question->id);
+        question.reset();
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), right.id);
+    }
+
+    /// The question was on a monitor that goes away, with the window that the user had before the desktop.
+    void theMonitorOfTheQuestionGoesAway()
+    {
+        Session s;
+        QVERIFY(s.init(2));
+        s.comp.setWorkspaceConfig(WorkspaceConfig{.mode = WorkspaceSwitchMode::PerOutput, .count = 1});
+        const OutputId away = s.comp.outputByName("OUT-2");
+        QVERIFY(s.openNew());
+        QVERIFY(s.comp.moveViewToOutput(s.newView, away));
+        s.comp.focusView(s.newView);
+        const Desktop left(s, Background, 0);
+        clickOnDesktop(s);
+        QCOMPARE(s.comp.input().keyboardFocus(), left.id);
+        QCOMPARE(s.comp.activeView(), s.newView);
+        Desktop question(s, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, 1);
+        question.setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), question.id);
+        QVERIFY(s.comp.removeOutput(away));
+        QCOMPARE(s.comp.input().keyboardFocus(), left.id);
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), left.id);
+    }
+
+    /// A click beside the panels gives the keys to the overview, and no older panel takes them.
+    void aClickInTheOverviewTakesTheKeyboardFromThePanels()
+    {
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        const Desktop older(s, ZWLR_LAYER_SHELL_V1_LAYER_TOP, 0, true, 200);
+        Desktop newer(s, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, 0, true, 100);
+        QVERIFY(s.comp.setViewMinimized(s.oldView, true));
+        clickOnDesktop(s);
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+        s.comp.setWorkspaceOverview(true);
+        clickOnDesktop(s, 640.0, BTN_LEFT, 150.0);
+        QCOMPARE(s.comp.input().keyboardFocus(), older.id);
+        clickOnDesktop(s, 640.0, BTN_LEFT, 50.0);
+        QCOMPARE(s.comp.input().keyboardFocus(), newer.id);
+        s.comp.injectPointerMotionAbsolute(2, 640.0, 600.0);
+        s.comp.injectPointerButton(3, BTN_LEFT, true);
+        QCOMPARE(s.comp.input().keyboardFocus(), SurfaceId{});
+        // A panel changes something.
+        newer.takeKeyboardOnDemand();
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+    }
+
+    /// The user goes to a workspace, so its window gets the keyboard and not the desktop.
+    void aWorkspaceSwitchGivesTheKeyboardToItsWindow()
+    {
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        QVERIFY(s.openNew());
+        const WorkspaceId here = s.comp.activeWorkspace();
+        const WorkspaceId other = s.comp.createWorkspace("Other");
+        QVERIFY(s.comp.moveViewToWorkspace(s.oldView, other));
+        clickOnDesktop(s);
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+        QVERIFY(s.comp.activateWorkspace(other));
+        QCOMPARE(s.comp.input().keyboardFocus(), s.surfaceOf(s.oldView));
+
+        // A window on the workspace that nobody sees closes.
+        QVERIFY(s.comp.activateWorkspace(here));
+        clickOnDesktop(s);
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+        s.oldWindow->close();
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+    }
+
+    /// Nobody sees the desktop any more, so it does not get the keyboard back.
+    void aCoveredDesktopDoesNotGetTheKeyboardBack()
+    {
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        QVERIFY(run(s, "focus-desktop"));
+        {
+            Desktop question(s, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY);
+            question.setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+            s.pump();
+            QVERIFY(s.comp.setViewFullscreen(s.oldView, true));
+            s.pump();
+        }
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), s.surfaceOf(s.oldView));
+    }
+
+    /// The user looks at the fullscreen window, and the other desktop had the keyboard only before.
+    void aFullscreenWindowGetsTheKeyboardAndNotTheOtherDesktop()
+    {
+        Session s;
+        QVERIFY(s.init(2));
+        const Desktop left(s, Background, 0);
+        const Desktop right(s, Background, 1);
+        clickOnDesktop(s, 1900.0);
+        QCOMPARE(s.comp.input().keyboardFocus(), right.id);
+        clickOnDesktop(s);
+        QCOMPARE(s.comp.input().keyboardFocus(), left.id);
+        QVERIFY(run(s, "fullscreen"));
+        QCOMPARE(s.comp.input().keyboardFocus(), s.surfaceOf(s.oldView));
+    }
+
+    /// The same when the other desktop comes next only after a question, a lock or a panel.
+    void aCoveredSurfaceDoesNotPassTheKeyboardOn_data()
+    {
+        QTest::addColumn<QString>("what");
+        for (const char* const what : {"question", "lock", "panel"}) {
+            QTest::newRow(what) << QString::fromLatin1(what);
+        }
+    }
+    void aCoveredSurfaceDoesNotPassTheKeyboardOn()
+    {
+        QFETCH(const QString, what);
+        Session s;
+        QVERIFY(s.init(2));
+        const Desktop left(s, Background, 0);
+        const Desktop right(s, Background, 1);
+        clickOnDesktop(s, 1900.0);
+        QCOMPARE(s.comp.input().keyboardFocus(), right.id);
+        if (what == QLatin1String("panel")) {
+            const Desktop panel(s, ZWLR_LAYER_SHELL_V1_LAYER_TOP, 0, true, 40);
+            clickOnDesktop(s, 640.0, BTN_LEFT, 20.0);
+            QCOMPARE(s.comp.input().keyboardFocus(), panel.id);
+            QVERIFY(s.comp.setViewFullscreen(s.oldView, true));
+            s.pump();
+            s.comp.applyCommits();
+            QCOMPARE(s.comp.input().keyboardFocus(), s.surfaceOf(s.oldView));
+            return;
+        }
+        clickOnDesktop(s);
+        QCOMPARE(s.comp.input().keyboardFocus(), left.id);
+        if (what == QLatin1String("lock")) {
+            LockScreen lock;
+            QVERIFY(lock.lock(s.comp));
+            QVERIFY(s.comp.setViewFullscreen(s.oldView, true));
+            s.pump();
+            lock.unlock(s.comp);
+        } else {
+            auto question = ask(s, /*released=*/false);
+            QVERIFY(s.comp.setViewFullscreen(s.oldView, true));
+            s.pump();
+            QCOMPARE(s.comp.input().keyboardFocus(), question->id);
+        }
+        s.pump();
+        s.comp.applyCommits();
+        QCOMPARE(s.comp.input().keyboardFocus(), s.surfaceOf(s.oldView));
+    }
+
+    /// An overlay of Phosphor, such as the list of the shortcuts, takes the keyboard for a moment.
+    void anOverlayOfPhosphorGivesTheKeyboardBack_data()
+    {
+        QTest::addColumn<bool>("hasQuestion");
+        QTest::addColumn<bool>("choosesWindow");
+        QTest::newRow("to the desktop") << false << false;
+        QTest::newRow("to a question") << true << false;
+        QTest::newRow("to the chosen window") << false << true;
+    }
+    void anOverlayOfPhosphorGivesTheKeyboardBack()
+    {
+        QFETCH(const bool, hasQuestion);
+        QFETCH(const bool, choosesWindow);
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        QVERIFY(run(s, "focus-desktop"));
+        std::unique_ptr<Desktop> question;
+        if (hasQuestion) {
+            question = ask(s, /*released=*/true);
+            QCOMPARE(s.comp.input().keyboardFocus(), question->id);
+        }
+        bool isOpen = true;
+        OverlayInputHooks hooks;
+        hooks.userData = &isOpen;
+        hooks.hasExclusiveKeyboard = [](void* d) {
+            return *static_cast<bool*>(d);
+        };
+        s.comp.setOverlayInputHooks(hooks);
+        const auto reset = qScopeGuard([&s] {
+            s.comp.setOverlayInputHooks({});
+        });
+        s.comp.refreshKeyboardFocus();
+        QVERIFY(!s.comp.input().keyboardFocus().isValid());
+        if (choosesWindow) {
+            s.comp.focusView(s.oldView);
+        }
+        isOpen = false;
+        s.comp.refreshKeyboardFocus();
+        QCOMPARE(s.comp.input().keyboardFocus(),
+                 choosesWindow     ? s.surfaceOf(s.oldView)
+                     : hasQuestion ? question->id
+                                   : desktop.id);
+        question.reset();
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), choosesWindow ? s.surfaceOf(s.oldView) : desktop.id);
+    }
+
+    void aTagSwitchGivesTheKeyboardToTheWindow()
+    {
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        QVERIFY(s.openNew());
+        QVERIFY(s.comp.setViewTags(s.oldView, std::vector<std::string>{"one"}));
+        QVERIFY(s.comp.setViewTags(s.newView, std::vector<std::string>{"two"}));
+        QVERIFY(s.comp.setActiveTags(std::vector<std::string>{"one"}));
+        s.comp.focusView(s.oldView);
+        clickOnDesktop(s);
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+        QVERIFY(s.comp.setActiveTags(std::vector<std::string>{"two"}));
+        QCOMPARE(s.comp.input().keyboardFocus(), s.surfaceOf(s.newView));
+
+        // Over a tag with no window.
+        clickOnDesktop(s);
+        QVERIFY(s.comp.setActiveTags(std::vector<std::string>{"empty"}));
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+        QVERIFY(!s.comp.activeView().isValid());
+        QVERIFY(s.comp.setActiveTags(std::vector<std::string>{"one"}));
+        QCOMPARE(s.comp.input().keyboardFocus(), s.surfaceOf(s.oldView));
+    }
+
+    /// The lock starts or ends while another surface has the keyboard for itself, or while a window covers the desktop
+    /// for a moment.
+    void theLockForgetsNoSurface_data()
+    {
+        QTest::addColumn<bool>("overlay");
+        QTest::newRow("an overlay of Phosphor is open at the unlock") << true;
+        QTest::newRow("a window is fullscreen during the lock") << false;
+    }
+    void theLockForgetsNoSurface()
+    {
+        QFETCH(const bool, overlay);
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        QVERIFY(run(s, "focus-desktop"));
+        auto question = ask(s, /*released=*/true);
+        bool isOpen = false;
+        OverlayInputHooks hooks;
+        hooks.userData = &isOpen;
+        hooks.hasExclusiveKeyboard = [](void* d) {
+            return *static_cast<bool*>(d);
+        };
+        s.comp.setOverlayInputHooks(hooks);
+        const auto reset = qScopeGuard([&s] {
+            s.comp.setOverlayInputHooks({});
+        });
+        LockScreen lock;
+        QVERIFY(lock.lock(s.comp));
+        if (overlay) {
+            isOpen = true;
+        } else {
+            QVERIFY(s.comp.setViewFullscreen(s.oldView, true));
+            // A commit of a layer surface looks at the surfaces that wait.
+            question->takeKeyboardOnDemand();
+            s.pump();
+            QVERIFY(s.comp.setViewFullscreen(s.oldView, false));
+            s.pump();
+        }
+        lock.unlock(s.comp);
+        s.pump();
+        if (overlay) {
+            QVERIFY(s.comp.input().keyboardFocus() != question->id);
+            isOpen = false;
+            s.comp.refreshKeyboardFocus();
+        }
+        QCOMPARE(s.comp.input().keyboardFocus(), question->id);
+        question.reset();
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+    }
+
+    /// A fullscreen window on the other output closes, and the panel there shows again. That picks the surface under a
+    /// pointer that did not move.
+    void aPointerThatRestsAfterAFullscreenWindowDoesNotTakeTheKeyboard_data()
+    {
+        QTest::addColumn<bool>("overWindow");
+        QTest::newRow("over a window") << true;
+        QTest::newRow("over the desktop") << false;
+    }
+    void aPointerThatRestsAfterAFullscreenWindowDoesNotTakeTheKeyboard()
+    {
+        QFETCH(const bool, overWindow);
+        Session s;
+        QVERIFY(s.init(2));
+        const Desktop left(s, Background, 0);
+        const Desktop right(s, Background, 1);
+        const Panel panel(s.newClient, 0, 1280, 40, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, s.newClient.outputs.back());
+        s.pump();
+        QVERIFY(s.openNew());
+        QVERIFY(s.comp.setViewGeometry(s.newView, RectI{1500, 100, 300, 200}));
+        Window covering(s.oldClient, "covering");
+        const ViewId coveringView = s.map(s.oldClient, covering);
+        QVERIFY(coveringView.isValid());
+        QVERIFY(s.comp.setViewFullscreen(coveringView, true, false, s.comp.outputs().ids().back()));
+        s.pump();
+        s.comp.applyCommits();
+        s.comp.injectPointerMotionAbsolute(2, overWindow ? 1600.0 : 2200.0, overWindow ? 200.0 : 600.0);
+        s.comp.focusView(s.oldView);
+        setPolicy(s, FocusPolicy::FollowMouse);
+        QVERIFY(run(s, "focus-desktop"));
+        QCOMPARE(s.comp.input().keyboardFocus(), left.id);
+        covering.close();
+        s.pump();
+        s.comp.applyCommits();
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), left.id);
+    }
+
+    /// The bar takes the keyboard for a drawer, closes it, and is on demand again for another one.
+    void aSurfaceThatGaveUpTheKeyboardDoesNotGetItBack()
+    {
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        QVERIFY(run(s, "focus-desktop"));
+        Desktop bar(s, ZWLR_LAYER_SHELL_V1_LAYER_TOP);
+        bar.setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), bar.id);
+        auto question = ask(s, /*released=*/false);
+        QCOMPARE(s.comp.input().keyboardFocus(), question->id);
+        bar.setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+        s.pump();
+        bar.takeKeyboardOnDemand();
+        s.pump();
+        question.reset();
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+    }
+
+    /// On the way to the question, the pointer crosses a window that is not the active one.
+    void thePointerOnItsWayToAQuestionChoosesNoWindow_data()
+    {
+        QTest::addColumn<unsigned>("delayMs");
+        QTest::newRow("at once") << 0U;
+        QTest::newRow("with a delay") << 200U;
+    }
+    void thePointerOnItsWayToAQuestionChoosesNoWindow()
+    {
+        QFETCH(const unsigned, delayMs);
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        QVERIFY(s.openNew());
+        s.comp.focusView(s.oldView);
+        QVERIFY(run(s, "focus-desktop"));
+        setPolicy(s, FocusPolicy::Sloppy, delayMs);
+        // It is small, so that the windows are beside it.
+        auto question = std::make_unique<Desktop>(s, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, 0, true, 40);
+        question->setKeyboard(ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+        s.pump();
+        s.comp.injectPointerMotionAbsolute(4, 800.0, 200.0);
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), question->id);
+        // The answer comes from the keyboard, while the pointer is still over the window.
+        question.reset();
+        s.pump();
+        s.advance(Second);
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+    }
+
+    /// The window that closes was the active one, and the placement engine or a plugin chooses the next one.
+    void aWindowThatAnObserverChoosesLeavesTheDesktopTheKeyboard()
+    {
+        struct Choice
+        {
+            Compositor* comp;
+            ViewId to;
+        };
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        QVERIFY(s.openNew());
+        s.comp.focusView(s.oldView);
+        QVERIFY(run(s, "focus-desktop"));
+        Choice choice{&s.comp, s.newView};
+        PlacementObserver observer;
+        observer.userData = &choice;
+        observer.onViewUnmapped = [](void* d, ViewId) {
+            const Choice& chosen = *static_cast<Choice*>(d);
+            chosen.comp->focusView(chosen.to);
+        };
+        s.comp.setPlacementObserver(observer);
+        const auto reset = qScopeGuard([&s] {
+            s.comp.setPlacementObserver(PlacementObserver{});
+        });
+        s.oldWindow->close();
+        s.pump();
+        QCOMPARE(s.comp.activeView(), s.newView);
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+    }
+
+    void aWindowThatClosesDuringAQuestion_data()
+    {
+        QTest::addColumn<bool>("released");
+        QTest::newRow("exclusive") << false;
+        QTest::newRow("on demand") << true;
+    }
+    void aWindowThatClosesDuringAQuestion()
+    {
+        QFETCH(const bool, released);
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        QVERIFY(s.openNew());
+        s.comp.focusView(s.oldView);
+        QVERIFY(run(s, "focus-desktop"));
+        auto question = ask(s, released);
+        s.oldWindow->close();
+        s.pump();
+        QCOMPARE(s.comp.activeView(), s.newView);
+        QCOMPARE(s.comp.input().keyboardFocus(), question->id);
+        question.reset();
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+    }
+
+    /// The double click of an icon was lost: the keyboard left the desktop between the two clicks.
+    void aWindowThatClosesLeavesTheDesktopTheKeyboard_data()
+    {
+        QTest::addColumn<bool>("isLast");
+        QTest::newRow("the last window") << true;
+        QTest::newRow("one of two windows") << false;
+    }
+    void aWindowThatClosesLeavesTheDesktopTheKeyboard()
+    {
+        QFETCH(const bool, isLast);
+        Session s;
+        QVERIFY(s.init());
+        const Desktop desktop(s);
+        if (!isLast) {
+            QVERIFY(s.openNew());
+            s.comp.focusView(s.oldView);
+        }
+        clickOnDesktop(s);
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+        s.clearLogs();
+        s.oldWindow->close();
+        s.pump();
+        s.comp.applyCommits();
+        s.pump();
+        QCOMPARE(s.comp.input().keyboardFocus(), desktop.id);
+        QVERIFY(!s.newClient.events.contains(QStringLiteral("keyboard leave panel")));
+        // The other window is the active one now, and the action gives it the keyboard.
+        QCOMPARE(s.comp.activeView(), isLast ? ViewId{} : s.newView);
+        if (!isLast) {
+            QVERIFY(run(s, "focus-desktop"));
+            QCOMPARE(s.comp.input().keyboardFocus(), s.surfaceOf(s.newView));
+        }
     }
 
     /// Windows that open and close do the same after the action and after a click.

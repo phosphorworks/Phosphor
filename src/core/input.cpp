@@ -430,6 +430,7 @@ void InputManager::shutdown()
     m_pointerY = 0.0;
     m_pointerFocus = SurfaceId{};
     m_keyboardFocus = SurfaceId{};
+    m_keyboardReturns.clear();
     m_activeView = ViewId{};
     m_cursorState = PointerCursorState{};
     m_pressedKeys.clear();
