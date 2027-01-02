@@ -1188,17 +1188,26 @@ private Q_SLOTS:
         if (QTest::currentTestFailed()) {
             return;
         }
-        // The address of a limit opens its row. With reduced motion the row can close again (workspace#423).
-        QVERIFY(limits->setProperty("expanded", false));
-        QTRY_COMPARE(limits->height(), closedHeight);
+        // The address of a limit opens its row and keeps it open, also with reduced motion and directly after the
+        // address of another limit (workspace#423).
         QVERIFY(host.motion->setProperty("slow", 1));
-        QVERIFY(host.motion->setProperty("reduced", false));
-        QVERIFY(QMetaObject::invokeMethod(host.page, "revealAnchor",
-                                          Q_ARG(QVariant, QVariant(QStringLiteral("phosphor:pluginMemoryCap")))));
-        QVERIFY(limits->property("expanded").toBool());
-        QTRY_VERIFY(!host.page->property("_revealPendingItem").value<QObject*>());
-        QVERIFY(limits->property("expanded").toBool());
-        QVERIFY(item("pluginMemoryCapControl")->isVisible());
+        const QString timeLimit = QStringLiteral("phosphor:pluginTimeout");
+        const QString memoryLimit = QStringLiteral("phosphor:pluginMemoryCap");
+        for (const bool isReduced : {true, false}) {
+            for (const QStringList& addresses : {QStringList{memoryLimit}, QStringList{timeLimit, memoryLimit}}) {
+                QVERIFY(host.motion->setProperty("reduced", true));
+                QVERIFY(limits->setProperty("expanded", false));
+                QTRY_COMPARE(limits->height(), closedHeight);
+                QVERIFY(host.motion->setProperty("reduced", isReduced));
+                for (const QString& address : addresses) {
+                    QVERIFY(QMetaObject::invokeMethod(host.page, "revealAnchor", Q_ARG(QVariant, QVariant(address))));
+                    QVERIFY(limits->property("expanded").toBool());
+                }
+                QTRY_VERIFY(!host.page->property("_revealPendingItem").value<QObject*>());
+                QVERIFY(limits->property("expanded").toBool());
+                QVERIFY(item("pluginMemoryCapControl")->isVisible());
+            }
+        }
         QVERIFY(host.motion->setProperty("reduced", true));
         QVERIFY(host.motion->setProperty("slow", 0));
 
