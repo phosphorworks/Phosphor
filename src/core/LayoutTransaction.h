@@ -54,6 +54,7 @@ struct LayoutTransactionEntry
     OutputId output{}; ///< The output whose layout gave the target
     StripId strip; ///< The strip that has the target. It has no output when none has it.
     std::array<std::int32_t, 2> scrolled{}; ///< StripPlace::scrolled of the view when it got the target
+    std::array<std::int32_t, 2> parked{}; ///< StripPlace::parked of the target
     bool isOutOfView = false; ///< The view did not show when it got the target, apart from a minimize
 };
 

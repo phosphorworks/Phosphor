@@ -1539,7 +1539,7 @@ void PlacementController::connectRuntimeSignals()
     }
     if (auto* const settings = m_runtime->settings()) {
         QObject::connect(settings, &PhosphorEngineRuntime::ISettings::settingsChanged, this, [this] {
-            m_moveStart.missedTile = true;
+            noteLayoutChange({});
         });
     }
     if (auto* const service = m_runtime->settingsService()) {
@@ -5966,6 +5966,7 @@ void PlacementController::handleOutputUpdated(OutputId id, const OutputHot& hot,
         reportPixelSize(hot, cold);
         forgetStripsOfMovedParts(id);
     }
+    m_compositor->noteStripChange(id);
     if (hot.enabled && m_panelSource) {
         m_panelSource->notifyOutputOffsetsChanged(name);
     }
@@ -8092,6 +8093,9 @@ void PlacementController::noteLayoutChange(const QString& screenId)
         || PhosphorIdentity::VirtualScreenId::samePhysical(screenId, m_moveStart.screenId)) {
         m_moveStart.missedTile = true;
     }
+    if (m_compositor) {
+        m_compositor->noteStripChange(outputIdForScreenId(screenId));
+    }
 }
 
 RectI PlacementController::workAreaForView(ViewId id) const
@@ -8332,6 +8336,7 @@ void PlacementController::noteShownWorkspaces()
                 before = shown;
                 // The movement belongs to the strip that went away.
                 forgetStrips(oid);
+                m_compositor->noteStripChange(oid);
             }
         }
     }
@@ -10643,6 +10648,7 @@ void PlacementController::handleSplitChanged(const QString& screenId)
     if (!m_running || !screens || screenId.isEmpty()) {
         return;
     }
+    m_compositor->noteStripChange(outputIdForScreenId(screenId));
     const QStringList parts =
         screens->hasVirtualScreens(screenId) ? screens->virtualScreenIdsFor(screenId) : QStringList{};
     const auto known = m_parts.constFind(screenId);

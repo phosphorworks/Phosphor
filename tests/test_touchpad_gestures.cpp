@@ -482,8 +482,9 @@ struct StripScene
         comp.shutdown();
     }
 
-    /// @p columnWidth is the share of the output that each column has.
-    [[nodiscard]] bool start(double columnWidth = 0.5)
+    /// @p columnWidth is the share of the strip that each column has. With @p isSplit the first output has two parts,
+    /// and the strip is in the right one.
+    [[nodiscard]] bool start(double columnWidth = 0.5, bool isSplit = false)
     {
         std::vector<OutputSpec> specs{
             OutputSpec{.name = "OUT-1", .width = 1200, .height = 800, .scale = 1.0},
@@ -526,6 +527,9 @@ struct StripScene
             return false;
         }
         QCoreApplication::processEvents();
+        if (isSplit && !split()) {
+            return false;
+        }
         comp.injectPointerMotionAbsolute(10, 300.0, 200.0);
         comp.injectPointerFrame();
         for (const char* const app : {"a", "b", "c", "d", "e"}) {
@@ -539,6 +543,29 @@ struct StripScene
         effects.layoutTransitionMs = 1500;
         comp.setEffectsConfig(effects);
         return true;
+    }
+
+    /// The first output gets two parts side by side, each with a strip. The left one is so narrow that the center of a
+    /// new window is in the right one.
+    [[nodiscard]] bool split()
+    {
+        auto* const runtime = controller->runtime();
+        const QString name = QStringLiteral("OUT-1");
+        PhosphorScreens::VirtualScreenConfig config{name, {}};
+        config.screens = {
+            {PhosphorIdentity::VirtualScreenId::make(name, 0), name, QStringLiteral("left"), QRectF(0, 0, 0.1, 1), 0},
+            {PhosphorIdentity::VirtualScreenId::make(name, 1), name, QStringLiteral("right"), QRectF(0.1, 0, 0.9, 1),
+             1},
+        };
+        if (!runtime->screenManager()->setVirtualScreenConfig(name, config)) {
+            return false;
+        }
+        return std::ranges::all_of(config.screens, [&](const auto& part) {
+            runtime->layoutManager()->assignLayoutById(part.id, 0, QString(), QStringLiteral("scrolling:"));
+            return QTest::qWaitFor([&] {
+                return controller->tilingHandler()->isScrollingScreen(part.id);
+            });
+        });
     }
 
     void advance(std::uint64_t milliseconds)
@@ -622,19 +649,33 @@ struct StripScene
         return std::nullopt;
     }
 
+    /// How far the geometry of @p view is from its place.
+    [[nodiscard]] std::array<std::int32_t, 2> parkedAt(ViewId view) const
+    {
+        const RectI content = comp.views().hot(view)->geometry;
+        const QPoint place = placeOf(view).value_or(QPoint());
+        return {content.x - place.x(), content.y - place.y()};
+    }
+
     /// The tiles on @p on whose record does not agree with their place in the strip. No tile waits.
     [[nodiscard]] QString wrongRecords(OutputId on) const
     {
         QStringList wrong;
         for (const OverviewStripPlace& place : comp.stripPlacesOn(on)) {
             const StripPlace& record = comp.views().hot(place.view)->strip;
-            if (record.id != StripId{.output = on, .part = place.part} || record.left() != std::array<std::int32_t, 2>{}
-                || comp.layoutTransactions().entryFor(place.view)) {
-                wrong.append(QStringLiteral("%1: in strip %2, left %3,%4")
+            const RectI frame = comp.viewFrameGeometry(place.view);
+            const std::array<std::int32_t, 2> parked = comp.isOutOfView(frame) && !place.overflows
+                ? std::array{frame.x - place.x, frame.y - place.y}
+                : std::array<std::int32_t, 2>{};
+            if (record.id != StripId{.output = on, .part = place.part} || record.parked != parked
+                || record.left() != std::array<std::int32_t, 2>{} || comp.layoutTransactions().entryFor(place.view)) {
+                wrong.append(QStringLiteral("%1: in strip %2, parked %3,%4 and not %5,%6")
                                  .arg(std::ranges::find(views, place.view) - views.begin())
                                  .arg(record.id.output == on)
-                                 .arg(record.left()[0])
-                                 .arg(record.left()[1]));
+                                 .arg(record.parked[0])
+                                 .arg(record.parked[1])
+                                 .arg(parked[0])
+                                 .arg(parked[1]));
             }
         }
         return wrong.join(QStringLiteral(", "));
@@ -644,12 +685,14 @@ struct StripScene
     [[nodiscard]] QString wrongDraws()
     {
         QStringList wrong;
-        const auto offset = static_cast<int>(std::lround(controller->motionRuntime()->stripOffset({.output = output})));
         for (const OverviewStripPlace& place : comp.stripPlacesOn(output)) {
+            const StripId strip{.output = output, .part = place.part};
+            const auto offset = static_cast<int>(std::lround(controller->motionRuntime()->stripOffset(strip)));
             const QPoint want = *placeOf(place.view) + QPoint(offset, 0);
             const RectI content = comp.views().hot(place.view)->geometry;
             const std::optional<QPoint> at = drawnAt(place.view);
-            const bool isInView = want.x() < 1200 && want.x() + content.width > 0;
+            const RectI area = place.part == 0 ? RectI{0, 0, 1200, 800} : place.area;
+            const bool isInView = want.x() < area.x + area.width && want.x() + content.width > area.x;
             if (at ? *at != want : isInView) {
                 wrong.append(QStringLiteral("%1: %2 and not %3")
                                  .arg(std::ranges::find(views, place.view) - views.begin())
@@ -712,6 +755,20 @@ enum class WhenFloats {
     Waiting,
 };
 
+enum class StripChange {
+    Scrolls,
+    Minimized,
+    MinimizedInTheSameFrame,
+    MinimizedInAPart,
+    ToOutput,
+    Closes,
+    Scale,
+    Gap,
+    Hidden,
+    DragCancelled,
+    Dropped,
+};
+
 enum class LockedIn {
     Scroll,
     HeldPan,
@@ -722,6 +779,7 @@ enum class LockedIn {
 
 Q_DECLARE_METATYPE(Leaves)
 Q_DECLARE_METATYPE(WhenFloats)
+Q_DECLARE_METATYPE(StripChange)
 Q_DECLARE_METATYPE(LockedIn)
 
 class TestTouchpadGestures : public QObject
@@ -739,6 +797,13 @@ private Q_SLOTS:
     void aWaitingWindowThatLeavesTheStripStaysInItsPicture();
     void aWindowThatDoesNotWaitDepartsFromWhereItIsShown_data();
     void aWindowThatDoesNotWaitDepartsFromWhereItIsShown();
+    void aTileOutOfViewKeepsItsDistanceFromItsPlace();
+    void aColumnComesIntoViewAfterAChangeOfItsStrip_data();
+    void aColumnComesIntoViewAfterAChangeOfItsStrip();
+    void aWaitingColumnInViewDoesNotJumpWithItsStrip();
+    void aColumnInViewDoesNotJumpWhenItStartsToWait_data();
+    void aColumnInViewDoesNotJumpWhenItStartsToWait();
+    void anOutputThatGoesAwayKeepsTheStrips();
     void aResizeKeepsTheTilesInTheirStrip_data();
     void aResizeKeepsTheTilesInTheirStrip();
     void aPictureOfTheDesktopHasAWaitingWindowAtItsPlace_data();
@@ -1820,13 +1885,19 @@ void TestTouchpadGestures::aWaitingWindowThatLeavesTheStripStaysInItsPicture_dat
 {
     QTest::addColumn<Leaves>("leaves");
     QTest::addColumn<bool>("isAtRest");
-    for (const bool isAtRest : {false, true}) {
-        const char* const when = isAtRest ? "strip at rest" : "strip moves";
-        QTest::addRow("floats by order, %s", when) << Leaves::FloatsByOrder << isAtRest;
-        QTest::addRow("floats, %s", when) << Leaves::Floats << isAtRest;
-        QTest::addRow("to an output, %s", when) << Leaves::ToOutput << isAtRest;
-        QTest::addRow("to a part, %s", when) << Leaves::ToPart << isAtRest;
-        QTest::addRow("to an output at once, %s", when) << Leaves::ToOutputAtOnce << isAtRest;
+    QTest::addColumn<int>("column"); // The scroll keeps column 1 in view. Column 0 goes out, and column 2 comes in.
+    QTest::addRow("column 0 floats by order") << Leaves::FloatsByOrder << false << 0;
+    QTest::addRow("column 0 to an output at once") << Leaves::ToOutputAtOnce << false << 0;
+    for (const int column : {1, 2}) {
+        for (const bool isAtRest : {false, true}) {
+            const std::string when =
+                "column " + std::to_string(column) + (isAtRest ? ", strip at rest" : ", strip moves");
+            QTest::addRow("floats by order, %s", when.c_str()) << Leaves::FloatsByOrder << isAtRest << column;
+            QTest::addRow("floats, %s", when.c_str()) << Leaves::Floats << isAtRest << column;
+            QTest::addRow("to an output, %s", when.c_str()) << Leaves::ToOutput << isAtRest << column;
+            QTest::addRow("to a part, %s", when.c_str()) << Leaves::ToPart << isAtRest << column;
+            QTest::addRow("to an output at once, %s", when.c_str()) << Leaves::ToOutputAtOnce << isAtRest << column;
+        }
     }
 }
 
@@ -1836,6 +1907,7 @@ void TestTouchpadGestures::aWaitingWindowThatLeavesTheStripStaysInItsPicture()
 {
     QFETCH(const Leaves, leaves);
     QFETCH(const bool, isAtRest);
+    QFETCH(const int, column);
     StripScene scene;
     if (!scene.gpu.initVulkan(/*enableValidation=*/false)) {
         QSKIP("Vulkan device unavailable in test environment");
@@ -1843,14 +1915,14 @@ void TestTouchpadGestures::aWaitingWindowThatLeavesTheStripStaysInItsPicture()
     QVERIFY(scene.start());
     Compositor& comp = scene.comp;
     QVERIFY(scene.scroll());
-    const ViewId view = scene.views[1];
+    const ViewId view = scene.views[static_cast<std::size_t>(column)];
     const MotionRuntime& motion = *scene.controller->motionRuntime();
-    scene.advance(60);
+    scene.advance(column == 0 ? 20 : 60);
     for (int i = 0; isAtRest && i < 120; ++i) {
         scene.advance(16);
     }
     const double offset = motion.stripOffset({.output = scene.output});
-    QVERIFY(isAtRest ? offset == 0.0 : offset > 50.0 && offset < 550.0);
+    QVERIFY(isAtRest ? offset == 0.0 : offset > 50.0 && offset < 595.0);
     const LayoutTransactionManager& layouts = comp.layoutTransactions();
     QVERIFY(layouts.entryFor(view));
     const auto placeOf = [&](ViewId window) -> const StripPlace& {
@@ -1861,7 +1933,10 @@ void TestTouchpadGestures::aWaitingWindowThatLeavesTheStripStaysInItsPicture()
     const RectI old = comp.views().hot(view)->geometry;
     const std::optional<QPoint> before = scene.drawnAt(view);
     QVERIFY(before);
-    QCOMPARE(*before, QPoint(old.x + static_cast<int>(std::lround(offset)) + scrolledBy[0], old.y));
+    // Column 2 is still at its parked geometry, and column 0 gets one.
+    const RectI inStrip = layouts.entryFor(view)->targetGeometry;
+    const QPoint inPlace = column == 2 ? QPoint(inStrip.x, inStrip.y) : QPoint(old.x + scrolledBy[0], old.y);
+    QCOMPARE(*before, inPlace + QPoint(static_cast<int>(std::lround(offset)), 0));
 
     if (leaves == Leaves::ToOutputAtOnce) {
         // This order does not wait for the client. The window departs from where it was shown.
@@ -1885,7 +1960,7 @@ void TestTouchpadGestures::aWaitingWindowThatLeavesTheStripStaysInItsPicture()
         QVERIFY(!placeOf(view).id.output.isValid());
 
         // A tile belongs to its strip also when its layout came without a scroll.
-        const ViewId tile = scene.views[2];
+        const ViewId tile = scene.views[column == 2 ? 1 : 2];
         const RectI place = comp.viewFrameGeometry(tile);
         PhosphorProtocol::TileRequestEntry request;
         request.windowId = scene.controller->canonicalIdForView(tile);
@@ -1927,12 +2002,36 @@ void TestTouchpadGestures::aWaitingWindowThatLeavesTheStripStaysInItsPicture()
     scene.advance(30);
     QVERIFY(comp.activeStripScrollForOutput(scene.output));
     const auto moved = static_cast<int>(std::lround(motion.stripOffset({.output = scene.output})));
-    QCOMPARE(scene.drawnAt(view), std::optional(QPoint(old.x + moved + scrolledBy[0], old.y)));
+    QCOMPARE(scene.drawnAt(view), std::optional(inPlace + QPoint(moved, 0)));
     for (int i = 0; i < 120; ++i) {
         scene.advance(16);
     }
     QVERIFY(isStripWaiting(comp, {.output = scene.output}));
-    QCOMPARE(scene.drawnAt(view), std::optional(QPoint(old.x + scrolledBy[0], old.y)));
+    QCOMPARE(scene.drawnAt(view), std::optional(inPlace));
+    if (column == 2) {
+        if (leaves == Leaves::ToPart) {
+            // The new layout has no place for the window in that strip, whose part crops it.
+            comp.setPlacementObserver(PlacementObserver{});
+            QCOMPARE(scene.drawnAt(view), std::optional(inPlace));
+            comp.setOutputStripScrollState(scene.output,
+                                           StripScrollState{.output = scene.output,
+                                                            .partLogical = RectI{0, 0, 300, 800},
+                                                            .workAreaLogical = {},
+                                                            .active = true});
+            FrameArena arena;
+            FramePlan plan(arena.resource());
+            comp.buildStripScrollPlan(scene.output, arena, plan);
+            QVERIFY(std::ranges::any_of(plan.offscreenPasses, [&](const OffscreenPassPlan& pass) {
+                return std::ranges::any_of(pass.draws, [&](const QuadDrawItem& item) {
+                    return item.surface == comp.views().hot(view)->surface && item.cropPixels == RectI{0, 0, 300, 800};
+                });
+            }));
+            return;
+        }
+        QVERIFY(scene.rest());
+        QCOMPARE(placeOf(view).parked, (std::array<std::int32_t, 2>{}));
+        return;
+    }
 
     if (isToOutput) {
         // The strip scrolls again, and the window that goes away is in none of its targets.
@@ -1997,6 +2096,8 @@ void TestTouchpadGestures::aWaitingWindowThatLeavesTheStripStaysInItsPicture()
     comp.layoutTransactions().cancelView(comp, away.view, /*getsTarget=*/false);
 
     // A window that comes into a strip that moves is at its own place until its client answers.
+    QVERIFY(comp.setViewGeometry(away.view, last.translated(0, 20), /*interactive=*/false, /*forceConfigure=*/false,
+                                 /*skipAnimation=*/true));
     comp.setStripPlace(away.view, {});
     LayoutTransactionTarget comes = away;
     comes.targetGeometry.x = last.x;
@@ -2007,7 +2108,7 @@ void TestTouchpadGestures::aWaitingWindowThatLeavesTheStripStaysInItsPicture()
     comp.setOutputStripScrollState(
         scene.output,
         StripScrollState{.output = scene.output, .workAreaLogical = {}, .offsetLogicalPx = 90.0, .active = true});
-    QCOMPARE(scene.drawnAt(away.view), std::optional(QPoint(last.x, last.y)));
+    QCOMPARE(scene.drawnAt(away.view), std::optional(QPoint(last.x, last.y + 20)));
     comp.clearOutputStripScrollState(scene.output);
     comp.layoutTransactions().cancelView(comp, away.view, /*getsTarget=*/false);
 
@@ -2103,6 +2204,315 @@ void TestTouchpadGestures::aWindowThatDoesNotWaitDepartsFromWhereItIsShown()
     QCOMPARE(QPoint(morph->fromRect.x + (isLeaving ? 0 : shift), morph->fromRect.y), *before);
 }
 
+/// The layout keeps a tile below the outputs when its place is out of view. Its distance from the place stays right
+/// after a scroll that gives the tile no new geometry, and after something else moves the tile.
+void TestTouchpadGestures::aTileOutOfViewKeepsItsDistanceFromItsPlace()
+{
+    StripScene scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/false)) {
+        QSKIP("Vulkan device unavailable in test environment");
+    }
+    QVERIFY(scene.start());
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.scroll());
+    QVERIFY(scene.rest());
+    const ViewId parked = scene.views.front();
+    const auto distance = [&] {
+        const std::vector<OverviewStripPlace> places = comp.stripPlacesOn(scene.output);
+        const auto place = std::ranges::find(places, parked, &OverviewStripPlace::view);
+        const RectI frame = comp.viewFrameGeometry(parked);
+        return place == places.end() ? std::array<std::int32_t, 2>{}
+                                     : std::array<std::int32_t, 2>{frame.x - place->x, frame.y - place->y};
+    };
+    QVERIFY(distance() != (std::array<std::int32_t, 2>{}));
+    QCOMPARE(comp.views().hot(parked)->strip.parked, distance());
+    // The distance belongs to the scroll that the geometry has, also while the clients did not answer.
+    const std::array<std::int32_t, 2> before = distance();
+    comp.focusView(scene.views[3]);
+    QCoreApplication::processEvents();
+    scene.advance(0);
+    QVERIFY(comp.layoutTransactions().entryFor(parked));
+    const StripPlace& waiting = comp.views().hot(parked)->strip;
+    QVERIFY(distance() != before);
+    QCOMPARE(waiting.parked,
+             (std::array<std::int32_t, 2>{distance()[0] + waiting.left()[0], distance()[1] + waiting.left()[1]}));
+    QVERIFY(scene.rest());
+    QCOMPARE(comp.views().hot(parked)->strip.parked, distance());
+    const RectI out = comp.views().hot(parked)->geometry;
+    QVERIFY(comp.setViewGeometry(parked, out.translated(0, 10)));
+    QCOMPARE(comp.views().hot(parked)->strip.parked, distance());
+    LayoutTransactionTarget again{.view = parked,
+                                  .targetGeometry = RectI{out.x, out.y, out.width - 20, out.height},
+                                  .output = scene.output,
+                                  .isInStrip = true};
+    QVERIFY(comp.beginLayoutTransaction(std::span(&again, 1)) != 0);
+    again.targetGeometry.y += 5;
+    QVERIFY(comp.layoutTransactions().replaceTarget(comp, again, comp.currentMonotonicNs()));
+    comp.takeStripPlace(*comp.layoutTransactions().entryFor(parked));
+    QVERIFY(comp.setViewGeometry(parked, again.targetGeometry));
+    QCOMPARE(comp.views().hot(parked)->strip.parked, distance());
+    QVERIFY(scene.rest());
+
+    // The layout of a workspace that did not show knew no place for the tile. The morph finds it.
+    const RectI below = comp.views().hot(parked)->geometry;
+    const std::array<std::int32_t, 2> away = distance();
+    comp.setStripPlace(parked, {.id = {.output = scene.output}});
+    QVERIFY(comp.setViewGeometry(parked, RectI{100, 100, below.width, below.height}));
+    const LayoutCrossfadeState* const morph = comp.activeLayoutCrossfadeForView(parked);
+    QVERIFY(morph);
+    QCOMPARE(morph->fromRect, below.translated(-away[0], -away[1]));
+}
+
+void TestTouchpadGestures::aColumnComesIntoViewAfterAChangeOfItsStrip_data()
+{
+    QTest::addColumn<StripChange>("change");
+    QTest::newRow("scrolls") << StripChange::Scrolls;
+    QTest::newRow("a column is minimized") << StripChange::Minimized;
+    QTest::newRow("a column is minimized in the same frame") << StripChange::MinimizedInTheSameFrame;
+    QTest::newRow("a column is minimized in a part of the output") << StripChange::MinimizedInAPart;
+    QTest::newRow("a column goes to another output") << StripChange::ToOutput;
+    QTest::newRow("a column closes") << StripChange::Closes;
+    QTest::newRow("the scale changes") << StripChange::Scale;
+    QTest::newRow("the gap changes") << StripChange::Gap;
+    QTest::newRow("a column closes while the workspace does not show") << StripChange::Hidden;
+    QTest::newRow("a drag is cancelled") << StripChange::DragCancelled;
+    QTest::newRow("a column is dropped") << StripChange::Dropped;
+}
+
+/// The last two columns show, the strip changes, and then the first column gets the focus. Its client does not answer.
+void TestTouchpadGestures::aColumnComesIntoViewAfterAChangeOfItsStrip()
+{
+    QFETCH(const StripChange, change);
+    StripScene scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/false)) {
+        QSKIP("Vulkan device unavailable in test environment");
+    }
+    QVERIFY(scene.start(0.5, /*isSplit=*/change == StripChange::MinimizedInAPart));
+    Compositor& comp = scene.comp;
+    const std::vector<ViewId> views = scene.views;
+    QVERIFY(scene.rest());
+    for (const std::size_t shown : {3u, 4u}) {
+        comp.focusView(views[shown]);
+        QVERIFY(scene.rest());
+    }
+    QCOMPARE(scene.wrongRecords(scene.output), QString());
+    QVERIFY(comp.isOutOfView(comp.viewFrameGeometry(views[0])));
+    QCOMPARE(comp.views().hot(views[0])->strip.id.part, change == StripChange::MinimizedInAPart ? 2u : 0u);
+    const auto close = [&] {
+        wl_surface_attach(scene.client.windows[1].surf, nullptr, 0, 0);
+        wl_surface_commit(scene.client.windows[1].surf);
+        pumpWayland(comp, scene.client.display);
+    };
+    switch (change) {
+    case StripChange::Scrolls:
+        comp.focusView(views[2]);
+        break;
+    case StripChange::Minimized:
+    case StripChange::MinimizedInTheSameFrame:
+    case StripChange::MinimizedInAPart:
+        QVERIFY(comp.setViewMinimized(views[1], true));
+        break;
+    case StripChange::ToOutput:
+        QVERIFY(comp.moveViewToOutput(views[1], scene.other));
+        break;
+    case StripChange::Closes:
+        close();
+        break;
+    case StripChange::Scale:
+        QVERIFY(comp.setOutputScale(scene.output, 1.5));
+        // The engine takes the new size later.
+        QTRY_VERIFY(scene.placeOf(views[4]) && scene.placeOf(views[4])->x() < 600);
+        break;
+    case StripChange::Gap:
+        scene.controller->runtime()->settings()->setInnerGap(40);
+        break;
+    case StripChange::Hidden: {
+        const WorkspaceId first = comp.activeWorkspace();
+        const WorkspaceId second = comp.createWorkspace("second");
+        QVERIFY(comp.setWorkspaceLayoutMode(second, WorkspaceLayoutMode::Scroll));
+        QVERIFY(comp.activateWorkspace(second));
+        QVERIFY(scene.rest());
+        close();
+        QVERIFY(scene.rest());
+        // The engine gives a tile of a hidden workspace another frame.
+        const RectI frame = comp.viewFrameGeometry(views[2]);
+        PhosphorProtocol::TileRequestEntry request;
+        request.windowId = scene.controller->canonicalIdForView(views[2]);
+        request.screenId = scene.controller->screenIdForOutput(scene.output);
+        request.x = frame.x;
+        request.y = frame.y + 5;
+        request.width = frame.width;
+        request.height = frame.height;
+        Q_EMIT scene.controller->runtime()->tilingService()->hiddenWindowsTileRequested({request});
+        QVERIFY(scene.rest());
+        QCOMPARE(comp.viewFrameGeometry(views[2]).y, frame.y + 5);
+        QCOMPARE(comp.views().hot(views[2])->strip.id, StripId{.output = scene.output});
+        QVERIFY(comp.activateWorkspace(first));
+        scene.advance(0);
+        // The layout of the hidden workspace has no distance, and the first frame needs it.
+        QCOMPARE(scene.parkedAt(views[0]), comp.views().hot(views[0])->strip.parked);
+        break;
+    }
+    case StripChange::DragCancelled:
+    case StripChange::Dropped: {
+        const RectI frame = comp.viewFrameGeometry(views[3]);
+        comp.injectPointerMotionAbsolute(5000, frame.x + 100.0, frame.y + 20.0);
+        comp.injectPointerFrame();
+        QVERIFY(comp.beginInteractiveMove(views[3]));
+        comp.injectPointerMotionAbsolute(5010, frame.x + 300.0, frame.y + 200.0);
+        comp.injectPointerFrame();
+        scene.advance(16);
+        QVERIFY(!comp.views().hot(views[3])->strip.id.output.isValid());
+        comp.endInteractiveGrab(/*cancelled=*/change == StripChange::DragCancelled);
+        break;
+    }
+    }
+    if (change != StripChange::MinimizedInTheSameFrame) {
+        QVERIFY(scene.rest());
+        QCOMPARE(scene.wrongRecords(scene.output), QString());
+        QCOMPARE(scene.wrongRecords(scene.other), QString());
+    }
+
+    comp.focusView(views[0]);
+    QCoreApplication::processEvents();
+    scene.advance(0);
+    QVERIFY(comp.layoutTransactions().entryFor(views[0]));
+    QVERIFY(comp.activeStripScrollForOutput(scene.output));
+    if (change == StripChange::Scale) {
+        return; // The picture has pixels and not logical coordinates.
+    }
+    for (int i = 0; i < 12; ++i) {
+        QCOMPARE(scene.wrongDraws(), QString());
+        scene.advance(30);
+    }
+    QVERIFY(scene.drawnAt(views[0]));
+    QVERIFY(scene.rest());
+    QCOMPARE(scene.wrongRecords(scene.output), QString());
+}
+
+/// Two columns come into view and wait for their clients, and a column between them comes back.
+void TestTouchpadGestures::aWaitingColumnInViewDoesNotJumpWithItsStrip()
+{
+    StripScene scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/false)) {
+        QSKIP("Vulkan device unavailable in test environment");
+    }
+    QVERIFY(scene.start());
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.rest());
+    QVERIFY(comp.setViewMinimized(scene.views[1], true));
+    for (const std::size_t shown : {3u, 4u}) {
+        comp.focusView(scene.views[shown]);
+        QVERIFY(scene.rest());
+    }
+    comp.focusView(scene.views[0]);
+    QCoreApplication::processEvents();
+    scene.advance(0);
+    scene.advance(120);
+    const ViewId view = scene.views[2];
+    const std::optional<QPoint> before = scene.drawnAt(view);
+    const auto placeInStrip = [&] {
+        return scene.placeOf(view)->x() - scene.placeOf(scene.views[0])->x();
+    };
+    const int place = placeInStrip();
+    QVERIFY(before && before->x() < 1200);
+    QVERIFY(comp.layoutTransactions().entryFor(view));
+    QVERIFY(comp.setViewMinimized(scene.views[1], false));
+    QCoreApplication::processEvents();
+    QVERIFY(placeInStrip() > place);
+    QVERIFY(comp.layoutTransactions().entryFor(view));
+    QCOMPARE(scene.drawnAt(view), before);
+    QVERIFY(scene.rest());
+    QCOMPARE(scene.wrongRecords(scene.output), QString());
+}
+
+void TestTouchpadGestures::aColumnInViewDoesNotJumpWhenItStartsToWait_data()
+{
+    QTest::addColumn<bool>("getsFocus");
+    QTest::newRow("the strip scrolls on") << false;
+    QTest::newRow("the last column gets the focus") << true;
+}
+
+/// The strip scrolls a column out of view that does not wait, and a column before it goes away.
+void TestTouchpadGestures::aColumnInViewDoesNotJumpWhenItStartsToWait()
+{
+    QFETCH(const bool, getsFocus);
+    StripScene scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/false)) {
+        QSKIP("Vulkan device unavailable in test environment");
+    }
+    QVERIFY(scene.start(1.0 / 3.0));
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.rest());
+    comp.focusView(scene.views[0]);
+    QCoreApplication::processEvents();
+    scene.advance(0);
+    scene.advance(60);
+    QVERIFY(scene.answer());
+    scene.advance(0);
+    const ViewId c = scene.views[2];
+    const ViewId d = scene.views[3];
+    const ViewId e = scene.views[4];
+    const std::optional<QPoint> cBefore = scene.drawnAt(c);
+    const std::optional<QPoint> dBefore = scene.drawnAt(d);
+    QVERIFY(cBefore && dBefore);
+    QVERIFY(!scene.drawnAt(e));
+    QVERIFY(comp.isOutOfView(comp.viewFrameGeometry(d)));
+    QVERIFY(comp.activeStripScrollForOutput(scene.output));
+    QVERIFY(comp.setViewMinimized(scene.views[1], true));
+    QCoreApplication::processEvents();
+    QVERIFY(comp.layoutTransactions().entryFor(d));
+    QCOMPARE(scene.drawnAt(c), cBefore);
+    QCOMPARE(scene.drawnAt(d), dBefore);
+    // The new place of the last column is where the picture still shows the column before it.
+    QVERIFY(!scene.drawnAt(e));
+    scene.advance(0);
+    QCOMPARE(scene.drawnAt(d), dBefore);
+    QVERIFY(!scene.drawnAt(e));
+    if (getsFocus) {
+        comp.focusView(e);
+        QCoreApplication::processEvents();
+        scene.advance(0);
+        QVERIFY(comp.layoutTransactions().entryFor(e));
+        const double offset = scene.controller->motionRuntime()->stripOffset({.output = scene.output});
+        QCOMPARE(scene.drawnAt(d), dBefore);
+        QCOMPARE(scene.drawnAt(e), *scene.placeOf(e) + QPoint(static_cast<int>(std::lround(offset)), 0));
+    }
+    QVERIFY(scene.rest());
+    QCOMPARE(scene.wrongRecords(scene.output), QString());
+    QCOMPARE(comp.views().hot(d)->geometry.x, getsFocus ? 406 : 802);
+}
+
+/// The tiles of an output that goes away float on the other one, and they are in no strip.
+void TestTouchpadGestures::anOutputThatGoesAwayKeepsTheStrips()
+{
+    StripScene scene;
+    if (!scene.gpu.initVulkan(/*enableValidation=*/false)) {
+        QSKIP("Vulkan device unavailable in test environment");
+    }
+    QVERIFY(scene.start());
+    Compositor& comp = scene.comp;
+    QVERIFY(scene.rest());
+    for (const std::size_t i : {1u, 2u, 3u}) {
+        QVERIFY(comp.moveViewToOutput(scene.views[i], scene.other));
+        QVERIFY(scene.rest());
+    }
+    QCOMPARE(comp.stripPlacesOn(scene.other).size(), std::size_t{3});
+    QCOMPARE(scene.wrongRecords(scene.output), QString());
+    QCOMPARE(scene.wrongRecords(scene.other), QString());
+    QVERIFY(comp.removeOutput(scene.other));
+    const std::vector<ViewId> moved(scene.views.begin() + 1, scene.views.begin() + 4);
+    QTRY_VERIFY(std::ranges::all_of(moved, [&](ViewId view) {
+        return comp.views().hot(view)->floating;
+    }));
+    QVERIFY(scene.rest());
+    for (const ViewId view : moved) {
+        QCOMPARE(comp.views().hot(view)->strip.id, StripId{});
+    }
+    QCOMPARE(comp.stripPlacesOn(scene.output).size(), std::size_t{2});
+    QCOMPARE(scene.wrongRecords(scene.output), QString());
+}
+
 void TestTouchpadGestures::aResizeKeepsTheTilesInTheirStrip_data()
 {
     QTest::addColumn<bool>("isCancelled");
@@ -2185,8 +2595,8 @@ void TestTouchpadGestures::aPictureOfTheDesktopHasAWaitingWindowAtItsPlace()
     const WorkspaceId second = comp.createWorkspace("second");
     QVERIFY(scene.scroll());
     scene.advance(100);
-    const std::array<ViewId, 1> waiting{scene.views[1]};
-    std::array<std::optional<QPoint>, 1> places;
+    const std::array<ViewId, 2> waiting{scene.views[1], scene.views[2]}; // The second one was out of view.
+    std::array<std::optional<QPoint>, 2> places;
     for (std::size_t i = 0; i < waiting.size(); ++i) {
         places[i] = scene.placeOf(waiting[i]);
         QVERIFY(places[i]);
