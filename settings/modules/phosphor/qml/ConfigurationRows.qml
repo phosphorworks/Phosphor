@@ -85,54 +85,60 @@ Column {
         }
     }
 
-    SettingGroup {
+    SettingSection {
+        objectName: "sectionFiles"
         width: parent.width
+        text: PhosphorI18n.i18n("Files")
 
-        PageRow {
-            page: place
-            anchor: "configFile"
-            text: "Phosphor"
+        SettingGroup {
+            width: parent.width
 
-            OpenButton {
-                objectName: "configFileControl"
-                enabled: root.domain?.hasFile ?? false
-            }
-        }
+            PageRow {
+                page: place
+                anchor: "configFile"
+                text: "Phosphor"
 
-        SwitchRow {
-            page: place
-            anchor: "configWatchReload"
-            text: PhosphorI18n.i18n("Reload when files change")
-            value: root.domain?.configWatchReload ?? true
-            modified: !value
-            onReset: root.domain.configWatchReload = true
-            onEdited: on => root.domain.configWatchReload = on
-        }
-
-        PageRow {
-            page: place
-            anchor: "configManagement"
-            text: PhosphorI18n.i18n("Import or export JSON")
-
-            Row {
-                spacing: Metrics.gap
-
-                Style.Button {
-                    objectName: "configExport"
-                    text: PhosphorI18n.i18n("Export...")
-                    icon.name: "upload"
-                    enabled: !root._isDialogOpen
-                    Accessible.name: PhosphorI18n.i18n("Export configuration to JSON file")
-                    onClicked: exportDialog.open()
+                OpenButton {
+                    objectName: "configFileControl"
+                    enabled: root.domain?.hasFile ?? false
                 }
+            }
 
-                Style.Button {
-                    objectName: "configImport"
-                    text: PhosphorI18n.i18n("Import...")
-                    icon.name: "download"
-                    enabled: !root._isDialogOpen
-                    Accessible.name: PhosphorI18n.i18n("Import configuration from JSON file")
-                    onClicked: importDialog.open()
+            SwitchRow {
+                page: place
+                anchor: "configWatchReload"
+                text: PhosphorI18n.i18n("Reload when files change")
+                value: root.domain?.configWatchReload ?? true
+                modified: !value
+                onReset: root.domain.configWatchReload = true
+                onEdited: on => root.domain.configWatchReload = on
+            }
+
+            PageRow {
+                page: place
+                anchor: "configManagement"
+                text: PhosphorI18n.i18n("Import or export JSON")
+
+                Row {
+                    spacing: Metrics.gap
+
+                    Style.Button {
+                        objectName: "configExport"
+                        text: PhosphorI18n.i18n("Export...")
+                        icon.name: "upload"
+                        enabled: !root._isDialogOpen
+                        Accessible.name: PhosphorI18n.i18n("Export configuration to JSON file")
+                        onClicked: exportDialog.open()
+                    }
+
+                    Style.Button {
+                        objectName: "configImport"
+                        text: PhosphorI18n.i18n("Import...")
+                        icon.name: "download"
+                        enabled: !root._isDialogOpen
+                        Accessible.name: PhosphorI18n.i18n("Import configuration from JSON file")
+                        onClicked: importDialog.open()
+                    }
                 }
             }
         }

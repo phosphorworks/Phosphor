@@ -43,7 +43,7 @@ T.Popup {
         if (domain)
             domain.questionShown = opened;
     }
-    onOpened: card.forceActiveFocus(Qt.TabFocusReason)
+    onOpened: keys.forceActiveFocus(Qt.PopupFocusReason)
 
     background: Item {}
 
@@ -65,6 +65,16 @@ T.Popup {
         defaultAnswer: "reject"
         onAccepted: root.domain.keepSettings()
         onRejected: root.domain.goBack()
+
+        // The card shows a focus ring whenever it has the keyboard itself. From here, the keys still go to the card, and
+        // the ring shows only after Tab.
+        Item {
+            id: keys
+
+            objectName: "keepSettingsKeys"
+            Accessible.role: Accessible.StaticText
+            Accessible.name: card.title
+        }
 
         Binding on shownSeconds {
             when: root._seconds > 0

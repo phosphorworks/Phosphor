@@ -103,6 +103,7 @@ Column {
                         from: 0
                         to: 100
                         number: Math.round(luminance._minimum)
+                        hasNumber: root._screen !== null
                         suffix: PhosphorI18n.i18nc("unit of brightness", "nits")
                         Accessible.name: PhosphorI18n.i18nc("a setting and one of its numbers", "%1, %2", luminance.text, PhosphorI18n.i18n("Minimum"))
                         onEdited: nits => root._source.setScreenLuminance(root._screen.name, nits, luminance._maximum)
@@ -114,6 +115,7 @@ Column {
                         to: 10000
                         stepSize: 10
                         number: Math.round(luminance._maximum)
+                        hasNumber: root._screen !== null
                         suffix: PhosphorI18n.i18nc("unit of brightness", "nits")
                         Accessible.name: PhosphorI18n.i18nc("a setting and one of its numbers", "%1, %2", luminance.text, PhosphorI18n.i18n("Maximum"))
                         onEdited: nits => root._source.setScreenLuminance(root._screen.name, luminance._minimum, nits)

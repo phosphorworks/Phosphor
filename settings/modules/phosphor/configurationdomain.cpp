@@ -54,6 +54,27 @@ QString messageAbout(const QString& path)
     return PhosphorFsLoader::settingsFileMessage(path, reasons, PhosphorFsLoader::SettingsFallback::Current);
 }
 
+QString asSentence(const QString& reason)
+{
+    const QString text = reason.trimmed();
+    if (text.isEmpty()) {
+        return QCoreApplication::translate("phosphor", "An error occurred.");
+    }
+    return text.endsWith(QLatin1Char('.')) ? text : text + QLatin1Char('.');
+}
+
+QString notExported(const QString& path, const QString& reason)
+{
+    return QCoreApplication::translate("phosphor", "%1 is not exported. %2")
+        .arg(QFileInfo(path).fileName(), asSentence(reason));
+}
+
+QString notImported(const QString& path, const QString& reason)
+{
+    return QCoreApplication::translate("phosphor", "%1 is not imported. %2")
+        .arg(QFileInfo(path).fileName(), asSentence(reason));
+}
+
 } // namespace
 
 ConfigurationDomain::ConfigurationDomain(PhosphorConfigStore* store, QObject* parent)
@@ -126,17 +147,17 @@ bool ConfigurationDomain::exportConfigToFile(const QString& destinationPath)
     QJsonObject root;
     QString err;
     if (!m_store->readRoot(root, err)) {
-        Q_EMIT ioActionFinished(false, err);
+        Q_EMIT ioActionFinished(false, notExported(dest, err));
         return false;
     }
     QSaveFile out(dest);
     if (!out.open(QIODevice::WriteOnly)) {
-        Q_EMIT ioActionFinished(false, out.errorString());
+        Q_EMIT ioActionFinished(false, notExported(dest, out.errorString()));
         return false;
     }
     const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
     if (out.write(payload) != payload.size() || !out.commit()) {
-        Q_EMIT ioActionFinished(false, out.errorString());
+        Q_EMIT ioActionFinished(false, notExported(dest, out.errorString()));
         return false;
     }
     Q_EMIT ioActionFinished(true, QCoreApplication::translate("phosphor", "Exported configuration."));
@@ -152,33 +173,34 @@ bool ConfigurationDomain::importConfigFromFile(const QString& sourcePath)
     }
     const QFileInfo fi(src);
     if (!fi.exists() || !fi.isFile()) {
-        Q_EMIT ioActionFinished(false,
-                                QCoreApplication::translate("phosphor", "Imported path must be a regular file."));
+        Q_EMIT ioActionFinished(
+            false, notImported(src, QCoreApplication::translate("phosphor", "The path must be a regular file.")));
         return false;
     }
     QFile in(src);
     if (!in.open(QIODevice::ReadOnly)) {
-        Q_EMIT ioActionFinished(false, in.errorString());
+        Q_EMIT ioActionFinished(false, notImported(src, in.errorString()));
         return false;
     }
     constexpr qint64 kMaxImportBytes = 4 * 1024 * 1024;
     const QByteArray raw = in.read(kMaxImportBytes + 1);
     if (raw.size() > kMaxImportBytes) {
-        Q_EMIT ioActionFinished(false, QCoreApplication::translate("phosphor", "Configuration file is too large."));
+        Q_EMIT ioActionFinished(false,
+                                notImported(src, QCoreApplication::translate("phosphor", "The file is too large.")));
         return false;
     }
-    QJsonParseError parseErr{};
-    const QJsonDocument doc = QJsonDocument::fromJson(raw, &parseErr);
-    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+    const auto settings = PhosphorFsLoader::parseSettings(raw);
+    if (!settings) {
+        const int line = settings.error().line;
         Q_EMIT ioActionFinished(
             false,
-            parseErr.error != QJsonParseError::NoError
-                ? parseErr.errorString()
-                : QCoreApplication::translate("phosphor", "Imported file must contain a JSON object."));
+            notImported(src,
+                        line > 0 ? QCoreApplication::translate("phosphor", "Line %1 is not correct.").arg(line)
+                                 : QString()));
         return false;
     }
 
-    const QJsonObject imported = doc.object();
+    const QJsonObject& imported = *settings;
     const ConfigReport report = configReport(imported);
     if (!report.errors.isEmpty()) {
         const QVariantMap firstErr = report.errors.first().toMap();
@@ -186,22 +208,19 @@ bool ConfigurationDomain::importConfigFromFile(const QString& sourcePath)
         const QString errMsg = firstErr.value(QLatin1String("message")).toString();
         // Most reasons start with the name of the setting.
         Q_EMIT ioActionFinished(
-            false,
-            errMsg.startsWith(errPath)
-                ? QCoreApplication::translate("phosphor", "Invalid configuration: %1").arg(errMsg)
-                : QCoreApplication::translate("phosphor", "Invalid configuration at %1: %2").arg(errPath, errMsg));
+            false, notImported(src, errMsg.startsWith(errPath) ? errMsg : errPath + QLatin1String(": ") + errMsg));
         return false;
     }
 
     QString err;
     if (!m_store->replaceRootDirect(imported, QStringLiteral("import"), err)) {
-        Q_EMIT ioActionFinished(false, err);
+        Q_EMIT ioActionFinished(false, notImported(src, err));
         return false;
     }
 
     bool isOn = true;
     if (!loadFromStore(isOn, err)) {
-        Q_EMIT ioActionFinished(false, err);
+        Q_EMIT ioActionFinished(false, notImported(src, err));
         return false;
     }
     setState(isOn, isOn);

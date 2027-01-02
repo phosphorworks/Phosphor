@@ -4,6 +4,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import Phosphor.Design
 import Phosphor.Style as Style
 
 // A number that changes in steps or that the user types. It shows `number` and sends `edited`, and it never changes
@@ -12,6 +13,8 @@ Style.SpinBox {
     id: root
 
     required property int number
+    // Without a number, the field shows a dash.
+    property bool hasNumber: true
 
     signal edited(value: int)
 
@@ -25,8 +28,27 @@ Style.SpinBox {
     value: number
     onNumberChanged: _showNumber()
     onValueModified: {
-        edited(value);
+        // A field that goes off while it has the keyboard reads its text.
+        if (hasNumber)
+            edited(value);
         value = Qt.binding(() => root.number);
+    }
+
+    // The dash is not a text of the editor: the control would read it as its number.
+    Binding {
+        target: root.contentItem
+        property: "opacity"
+        value: root.hasNumber ? 1 : 0
+    }
+
+    Text {
+        objectName: "noNumber"
+        anchors.centerIn: parent
+        visible: !root.hasNumber
+        text: "–"
+        textFormat: Text.PlainText
+        color: Theme.text
+        font: root.font
     }
 
     Connections {
