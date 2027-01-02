@@ -2430,7 +2430,9 @@ public:
                                   bool hasVertV120, std::int32_t vertV120, bool vertStop, bool hasHoriz,
                                   double horizVal, bool hasHorizV120, std::int32_t horizV120, bool horizStop);
     void injectPointerFrame();
-    void injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed, bool fromVirtualKeyboard = false);
+    /// No client gets a key of a virtual keyboard that is not @p isSeen. It only changes the modifiers.
+    void injectKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed, bool fromVirtualKeyboard = false,
+                   bool isSeen = true);
     /// Emit a wl_keyboard key event with WL_KEYBOARD_KEY_STATE_REPEATED to v10+ clients
     /// when @p evdevKeycode is currently held on the focused surface.
     void injectKeyRepeat(std::uint32_t timeMs, std::uint32_t evdevKeycode);
@@ -4232,6 +4234,35 @@ private:
     [[nodiscard]] bool isDesktopMenuNode(NodeId node) const noexcept;
     /// Puts the desktop menus on @p oh below the entries @p above, for a frame that draws each layer by itself.
     void insertDesktopMenus(const OutputHot& oh, std::pmr::vector<DrawListEntry>& above) const;
+    /// True when the surface shows and takes the keyboard, "on demand" or "exclusive".
+    [[nodiscard]] bool canLayerHaveKeyboard(LayerSurfaceId id) const noexcept;
+    /// While the session is locked: finds a new claim, and forgets each surface that takes no keyboard any more.
+    void updateLayerKeyboardAfterUnlock();
+    /// Marks that a view closes or hides, until the end of the scope. The compositor, the placement engine or a plugin
+    /// can choose the next view then, also when the view was not the active one. The next view did not ask for the
+    /// keyboard, so a layer surface that waits for the unlock still gets it.
+    class ViewReplacement
+    {
+    public:
+        ViewReplacement(Compositor& compositor, bool replaces) noexcept
+            : m_compositor(compositor)
+            , m_before(std::exchange(compositor.m_replacesView, compositor.m_replacesView || replaces))
+        {
+        }
+        ~ViewReplacement()
+        {
+            m_compositor.m_replacesView = m_before;
+        }
+        ViewReplacement(const ViewReplacement&) = delete;
+        ViewReplacement& operator=(const ViewReplacement&) = delete;
+
+    private:
+        Compositor& m_compositor;
+        const bool m_before;
+    };
+    void giveKeyboardBackToLayer();
+    /// The user still holds keys of the password at the unlock. No client gets a key event for them.
+    void hideHeldKeys();
     void focusLockSurface();
     void retireSessionLockSurfaces();
     void updateInteractiveGrabMotion(double globalX, double globalY);
@@ -4507,6 +4538,17 @@ private:
     NodeId m_layerLock;
     NodeId m_lockBackdropContainer;
     bool m_sessionLocked = false;
+    /// The layer surfaces that get the keyboard at the unlock. Another view that becomes active ends both, but not the
+    /// claim of a surface that is still "exclusive". See ViewReplacement for the exception.
+    struct LayerKeyboardAfterUnlock
+    {
+        /// It had the keyboard before the lock.
+        LayerSurfaceId before;
+        /// The last one that took the keyboard with "exclusive" during the lock. It goes first, also when it is
+        /// "on demand" by now.
+        LayerSurfaceId claim;
+    };
+    LayerKeyboardAfterUnlock m_layerKeyboardAfterUnlock;
     bool m_shuttingDown = false;
     /// Views that get no tiled-state configure yet, because a configure that carries the states follows in the same
     /// call. A view can be held more than once (nested calls).
@@ -4875,6 +4917,7 @@ private:
     bool m_pendingFfmByMotion = false; ///< See applyDeferredFocusTarget()
     ViewId m_pointerView; ///< The window below the pointer, with its frame, at the last updatePointerFocusAt()
     bool m_userActs = false; ///< See UserAct
+    bool m_replacesView = false; ///< See ViewReplacement
     double m_ffmScrollAccum = 0.0;
     std::uint64_t m_lastScrollNs = 0;
     double m_scrollOriginX = 0.0;

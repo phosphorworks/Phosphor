@@ -51,6 +51,8 @@ public:
     void broadcastKeymap();
     void broadcastRepeatInfo();
     void setKeyboardFocus(SurfaceId surfaceId);
+    /// No client gets the release of a key that a virtual keyboard holds now.
+    void hideHeldVirtualKeys();
     void sendKey(std::uint32_t timeMs, std::uint32_t evdevKeycode, bool pressed);
     void sendKeyRepeat(std::uint32_t timeMs, std::uint32_t evdevKeycode);
     /// Sends @p mods to the client with the keyboard. The target of a drag hears of them too.
@@ -189,6 +191,8 @@ private:
         WlSeatGlobal* owner = nullptr;
         bool hasKeymap = false;
         std::vector<std::uint32_t> pressedKeys;
+        /// The keys of pressedKeys whose release no client gets.
+        std::vector<std::uint32_t> hiddenKeys;
     };
 
     struct VirtualPointerBinding

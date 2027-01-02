@@ -226,6 +226,8 @@ public:
     std::uint32_t lastButtonSerial = 0;
     /// The input events, such as "keyboard enter A".
     QStringList events;
+    /// The keys that the last keyboard enter names as held.
+    std::vector<std::uint32_t> heldAtEnter;
     /// The layout group of the last modifiers event.
     std::uint32_t group = 0;
 
@@ -316,7 +318,9 @@ private:
                         ::close(fd);
                     },
                 .enter =
-                    [](void* d, wl_keyboard*, std::uint32_t, wl_surface* s, wl_array*) {
+                    [](void* d, wl_keyboard*, std::uint32_t, wl_surface* s, wl_array* keys) {
+                        const auto* const first = static_cast<const std::uint32_t*>(keys->data);
+                        static_cast<Client*>(d)->heldAtEnter.assign(first, first + keys->size / sizeof(std::uint32_t));
                         static_cast<Client*>(d)->add(QStringLiteral("keyboard enter ") + nameOf(s));
                     },
                 .leave =
@@ -662,6 +666,12 @@ public:
     [[nodiscard]] zwlr_layer_surface_v1* layerSurface() const
     {
         return m_layer;
+    }
+
+    void hide()
+    {
+        wl_surface_attach(m_surface, nullptr, 0, 0);
+        wl_surface_commit(m_surface);
     }
 
     void setLayer(std::uint32_t layer)

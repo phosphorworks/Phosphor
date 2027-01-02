@@ -2230,7 +2230,15 @@ void WlSeatGlobal::vkbKey(wl_client*, wl_resource* resource, std::uint32_t time,
         }
         bind->pressedKeys.erase(it);
     }
-    bind->owner->m_compositor->injectKey(time, key, pressed, /*fromVirtualKeyboard=*/true);
+    const bool isHidden = std::erase(bind->hiddenKeys, key) > 0;
+    bind->owner->m_compositor->injectKey(time, key, pressed, /*fromVirtualKeyboard=*/true, /*isSeen=*/!isHidden);
+}
+
+void WlSeatGlobal::hideHeldVirtualKeys()
+{
+    for (auto& [res, bind] : m_virtualKeyboardBindings) {
+        bind->hiddenKeys = bind->pressedKeys;
+    }
 }
 
 void WlSeatGlobal::vkbModifiers(wl_client*, wl_resource* resource, std::uint32_t depressed, std::uint32_t latched,
@@ -2286,7 +2294,8 @@ void WlSeatGlobal::vkbMgrCreate(wl_client* client, wl_resource* resource, wl_res
         if (bind && bind->owner) {
             if (bind->owner->m_compositor) {
                 for (const std::uint32_t k : bind->pressedKeys) {
-                    bind->owner->m_compositor->injectKey(0, k, false, /*fromVirtualKeyboard=*/true);
+                    bind->owner->m_compositor->injectKey(0, k, false, /*fromVirtualKeyboard=*/true,
+                                                         /*isSeen=*/!std::ranges::contains(bind->hiddenKeys, k));
                 }
             }
             bind->owner->m_virtualKeyboardBindings.erase(r);
