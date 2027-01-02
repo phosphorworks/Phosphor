@@ -4066,8 +4066,16 @@ private:
     void updateAccessibilityZoomForPointer(double globalX, double globalY, bool notify = true) noexcept;
     void notifyAccessibilityChanged() noexcept;
     void clampPointerToOutputs(double& globalX, double& globalY) const noexcept;
-    /// A valid @p heir, a window that the user can see, comes first.
-    void focusTopmostMappedView(ViewId heir = {});
+    /// Where the keyboard goes when the active view changes.
+    enum class KeyboardMove : std::uint8_t {
+        ToView,
+        /// A layer surface that has the keyboard keeps it, because the user works there and did not ask for the view.
+        StaysOnLayer,
+    };
+    void focusView(ViewId viewId, KeyboardMove move);
+    /// A valid @p heir, a window that the user can see, comes first. Without a window, a layer surface that has the
+    /// keyboard always keeps it.
+    void focusTopmostMappedView(ViewId heir = {}, KeyboardMove move = KeyboardMove::StaysOnLayer);
     void sendToplevelActivation(XdgToplevelId toplevelId, bool activated);
     /// Tell a window that it is active or no longer active. During a session lock, the unlock does it.
     void sendViewActivation(ViewId viewId, bool activated);
@@ -4223,6 +4231,15 @@ private:
     [[nodiscard]] bool desktopHasKeyboard() const noexcept;
     /// True when that surface is on an output that a fullscreen view covers.
     [[nodiscard]] bool isDesktopWithKeyboardCovered() const noexcept;
+    /// True when @p surface is a layer surface that takes the keyboard and that no fullscreen view covers.
+    [[nodiscard]] bool layerCanHoldKeyboard(SurfaceId surface) const noexcept;
+    /// Gives the keyboard to @p surface, and remembers the layer surface that had it.
+    void moveKeyboardToLayer(SurfaceId surface);
+    /// Gives the keyboard to the latest layer surface that had it before. False when there is none, or when a
+    /// fullscreen view covers it.
+    bool giveKeyboardToEarlierLayer();
+    /// Takes the surfaces out of @p surfaces that are gone or that take no keyboard any more.
+    void forgetLayersWithoutKeyboard(std::vector<SurfaceId>& surfaces) const;
     void updateLayerKeyboardFocus();
     /// Hide each top-layer surface on an output that a fullscreen view covers, and show it again after.
     /// @p mayMoveFocus as in updatePointerFocusAt().
@@ -4240,7 +4257,7 @@ private:
     void updateLayerKeyboardAfterUnlock();
     /// Marks that a view closes or hides, until the end of the scope. The compositor, the placement engine or a plugin
     /// can choose the next view then, also when the view was not the active one. The next view did not ask for the
-    /// keyboard, so a layer surface that waits for the unlock still gets it.
+    /// keyboard, so a layer surface that has it keeps it, and one that waits for the unlock still gets it.
     class ViewReplacement
     {
     public:
@@ -4547,6 +4564,9 @@ private:
         /// The last one that took the keyboard with "exclusive" during the lock. It goes first, also when it is
         /// "on demand" by now.
         LayerSurfaceId claim;
+        /// The layer surfaces that get the keyboard after `before`, see InputManager::keyboardReturns(). A question of
+        /// the desktop can hide during the lock, and then the desktop gets the keyboard at the unlock.
+        std::vector<SurfaceId> earlier;
     };
     LayerKeyboardAfterUnlock m_layerKeyboardAfterUnlock;
     bool m_shuttingDown = false;

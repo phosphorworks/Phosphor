@@ -870,6 +870,21 @@ public:
     void setKeyboardFocus(SurfaceId surface) noexcept
     {
         m_keyboardFocus = surface;
+        if (surface.isValid()) {
+            m_keyboardReturns.clear();
+        }
+    }
+
+    /// The layer surfaces that had the keyboard before the one that has it now, the latest one last. Each took it from
+    /// the one before. They get it back in that order. A new focus clears the list.
+    [[nodiscard]] const std::vector<SurfaceId>& keyboardReturns() const noexcept
+    {
+        return m_keyboardReturns;
+    }
+
+    void setKeyboardReturns(std::vector<SurfaceId> surfaces) noexcept
+    {
+        m_keyboardReturns = std::move(surfaces);
     }
 
     [[nodiscard]] ViewId activeView() const noexcept
@@ -1053,6 +1068,7 @@ private:
     double m_pointerY = 0.0;
     SurfaceId m_pointerFocus;
     SurfaceId m_keyboardFocus;
+    std::vector<SurfaceId> m_keyboardReturns; ///< See keyboardReturns()
     ViewId m_activeView;
     PointerCursorState m_cursorState{};
 

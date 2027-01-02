@@ -2195,6 +2195,12 @@ bool Compositor::removeOutput(OutputId id)
     if (m_workspaceConfig.mode == WorkspaceSwitchMode::PerOutput) {
         syncGhostVisibility();
         if (m_input.activeView().isValid() && !isViewVisibleOnActiveWorkspace(m_input.activeView())) {
+            if (closedAnyLayer && !m_sessionLocked && !m_input.keyboardFocus().isValid()
+                && !exclusiveLayerKeyboardTarget().isValid() && !hasExclusiveOverlayKeyboard()) {
+                // A question went away with the output. The surface that had the keyboard before it comes before the
+                // next window.
+                (void)giveKeyboardToEarlierLayer();
+            }
             focusTopmostMappedView();
         }
     }
@@ -8073,24 +8079,24 @@ SurfaceId Compositor::topOrOverlayLayerSurfaceAt(double globalX, double globalY,
     return hitTestLayer(m_layerTop);
 }
 
-void Compositor::focusTopmostMappedView(ViewId heir)
+void Compositor::focusTopmostMappedView(ViewId heir, KeyboardMove move)
 {
     // The compositor chooses here, also when the user closed a window.
     const UserAct userActs(*this, false);
     const ViewReplacement replacement(*this, m_input.activeView().isValid());
     if (isViewVisibleOnActiveWorkspace(heir)) {
         raiseView(heir);
-        focusView(heir);
+        focusView(heir, move);
         return;
     }
     // The window that came to the front last, and not one that only stays above.
     for (auto it = m_raiseOrder.rbegin(); it != m_raiseOrder.rend(); ++it) {
         if (isViewVisibleOnActiveWorkspace(*it)) {
-            focusView(*it);
+            focusView(*it, move);
             return;
         }
     }
-    focusView(ViewId{});
+    focusView(ViewId{}, KeyboardMove::StaysOnLayer);
 }
 
 void Compositor::sendToplevelActivation(XdgToplevelId toplevelId, bool activated)
@@ -8318,16 +8324,26 @@ void Compositor::answerBlockedWindows()
 
 void Compositor::focusView(ViewId viewId)
 {
+    focusView(viewId, m_replacesView ? KeyboardMove::StaysOnLayer : KeyboardMove::ToView);
+}
+
+void Compositor::focusView(ViewId viewId, KeyboardMove move)
+{
     // The client ignores the input of a window with a modal dialog.
     viewId = focusTargetOf(viewId);
     // During a session lock, this records the active view. The keyboard stays with the lock surface that has it, and
     // setSessionLocked() gives the view the rest.
     const SurfaceId exclusive = exclusiveLayerKeyboardTarget();
-    const bool suppressWaylandKb = m_sessionLocked || exclusive.isValid() || hasExclusiveOverlayKeyboard();
+    const bool suppressWaylandKb = m_sessionLocked || exclusive.isValid() || hasExclusiveOverlayKeyboard()
+        || (move == KeyboardMove::StaysOnLayer && layerCanHoldKeyboard(m_input.keyboardFocus()));
+    if (viewId.isValid() && move == KeyboardMove::ToView) {
+        // A launcher can have the keyboard now. After it, this view gets the keyboard, and not the desktop.
+        m_input.setKeyboardReturns({});
+    }
     const ViewId prevView = m_input.activeView();
     if (m_sessionLocked && viewId != prevView && !m_replacesView) {
         const SurfaceHot* const sh = m_surfaces.hot(exclusive);
-        m_layerKeyboardAfterUnlock = {.before = {}, .claim = sh ? sh->layerSurface : LayerSurfaceId{}};
+        m_layerKeyboardAfterUnlock = {.before = {}, .claim = sh ? sh->layerSurface : LayerSurfaceId{}, .earlier = {}};
     }
     if (prevView == viewId) {
         if (viewId.isValid()) {
@@ -9658,11 +9674,16 @@ void Compositor::applyDeferredFocusTarget(ViewId target, bool clearFocus, bool b
         const bool keepsKeyboard =
             keyboard && pointer && m_scene.isAncestor(keyboard->containerNode, pointer->containerNode);
         if (m_input.activeView().isValid() && !keepsKeyboard) {
-            focusView(ViewId{});
+            focusView(ViewId{}, byMotion ? KeyboardMove::ToView : KeyboardMove::StaysOnLayer);
         }
     } else if (target.isValid() && m_views.alive(target)
                && (m_input.activeView() != focusTargetOf(target) || (byMotion && layerGivesKeyboardBack()))) {
-        focusView(target);
+        // A pointer that rests is no choice. Neither is one that crosses a window on its way to a surface with the
+        // exclusive keyboard, such as a question.
+        focusView(target,
+                  byMotion && !exclusiveLayerKeyboardTarget().isValid() && !hasExclusiveOverlayKeyboard()
+                      ? KeyboardMove::ToView
+                      : KeyboardMove::StaysOnLayer);
         if (m_input.raiseOnFocus()) {
             raiseView(target);
         }
@@ -10191,6 +10212,15 @@ void Compositor::injectPointerButton(std::uint32_t timeMs, std::uint32_t button,
                     if (!exclVisibleInOverview) {
                         const ViewId activeView = m_input.activeView();
                         const ViewHot* const avh = activeView.isValid() ? m_views.hot(activeView) : nullptr;
+                        // No other panel gets the keyboard instead. The desktop still does, after the overview.
+                        std::vector<SurfaceId> returns = m_input.keyboardReturns();
+                        std::erase_if(returns, [this](SurfaceId id) {
+                            const SurfaceHot* const sh = m_surfaces.hot(id);
+                            const LayerSurfaceHot* const lh = sh ? m_layerSurfaces.hot(sh->layerSurface) : nullptr;
+                            return !lh || lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_TOP
+                                || lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+                        });
+                        m_input.setKeyboardReturns(std::move(returns));
                         m_wlSeat.setKeyboardFocus((avh && isViewVisibleOnActiveWorkspace(activeView)) ? avh->surface
                                                                                                       : SurfaceId{});
                     }
@@ -12934,7 +12964,8 @@ bool Compositor::activateWorkspace(WorkspaceId id, OutputId targetOutput)
     }
 
     if (!isViewVisibleOnActiveWorkspace(m_input.activeView())) {
-        focusTopmostMappedView();
+        // The user went to this workspace, so its window gets the keyboard.
+        focusTopmostMappedView({}, KeyboardMove::ToView);
     }
     m_extWorkspace.notifyWorkspacesChanged();
     if (m_placementObserver.onWorkspaceChanged) {
@@ -13488,8 +13519,9 @@ void Compositor::syncAllViewVisibilitiesAfterTagChange()
     }
     syncGhostVisibility();
     damageAllOutputs();
-    if (m_input.activeView().isValid() && !isViewVisibleOnActiveWorkspace(m_input.activeView())) {
-        focusTopmostMappedView();
+    if (!isViewVisibleOnActiveWorkspace(m_input.activeView())) {
+        // The user went to these tags, so their window gets the keyboard.
+        focusTopmostMappedView({}, KeyboardMove::ToView);
     }
     if (m_placementObserver.onWorkspacesUpdated) {
         m_placementObserver.onWorkspacesUpdated(m_placementObserver.userData);
@@ -20049,7 +20081,9 @@ void Compositor::setSessionLocked(bool locked)
     if (locked) {
         saveKeyboardLayoutOf(m_input.activeView());
         const SurfaceHot* const keyboard = m_surfaces.hot(m_input.keyboardFocus());
-        m_layerKeyboardAfterUnlock = {.before = keyboard ? keyboard->layerSurface : LayerSurfaceId{}, .claim = {}};
+        m_layerKeyboardAfterUnlock = {.before = keyboard ? keyboard->layerSurface : LayerSurfaceId{},
+                                      .claim = {},
+                                      .earlier = m_input.keyboardReturns()};
     }
     m_sessionLocked = locked;
     // Before the other events of the lock, so that none of them has private text.
@@ -20204,25 +20238,38 @@ void Compositor::updateLayerKeyboardAfterUnlock()
             *id = {};
         }
     }
+    forgetLayersWithoutKeyboard(waiting.earlier);
 }
 
 void Compositor::giveKeyboardBackToLayer()
 {
-    const LayerKeyboardAfterUnlock waiting = std::exchange(m_layerKeyboardAfterUnlock, {});
-    for (const LayerSurfaceId id : {waiting.claim, waiting.before}) {
-        if (!canLayerHaveKeyboard(id)) {
-            continue;
+    LayerKeyboardAfterUnlock waiting = std::exchange(m_layerKeyboardAfterUnlock, {});
+    // The latest one goes first.
+    std::vector<SurfaceId>& order = waiting.earlier;
+    for (const LayerSurfaceId id : {waiting.before, waiting.claim}) {
+        if (const LayerSurfaceHot* const lh = m_layerSurfaces.hot(id)) {
+            const SurfaceId surface = lh->surface;
+            std::erase(order, surface);
+            order.push_back(surface);
         }
-        const LayerSurfaceHot* const lh = m_layerSurfaces.hot(id);
-        // A window can be fullscreen since the lock. It covers each layer but the overlay, and the next commit hides
-        // the surface.
-        if (lh->layer != ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY && fullscreenViewCoversOutput(lh->output)) {
-            continue;
-        }
-        // False when another surface or an overlay of Phosphor has the keyboard for itself.
-        (void)focusLayerSurface(lh->surface);
+    }
+    forgetLayersWithoutKeyboard(order);
+    if (order.empty()) {
         return;
     }
+    const SurfaceId next = order.back();
+    order.pop_back();
+    // A window can be fullscreen since the lock. It covers each layer but the overlay, and the next commit hides the
+    // surface. The user looks at the window then, and not at an older surface on another output.
+    const LayerSurfaceHot* const lh = m_layerSurfaces.hot(m_surfaces.hot(next)->layerSurface);
+    if (lh->layer != ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY && fullscreenViewCoversOutput(lh->output)) {
+        return;
+    }
+    // False when another surface or an overlay of Phosphor has the keyboard for itself.
+    if (!focusLayerSurface(next)) {
+        order.push_back(next);
+    }
+    m_input.setKeyboardReturns(std::move(order));
 }
 
 void Compositor::retireSessionLockSurfaces()
@@ -20356,6 +20403,10 @@ void Compositor::syncTopLayerFullscreenVisibility(bool mayMoveFocus)
             const SurfaceHot* const fh = focus.isValid() ? m_surfaces.hot(focus) : nullptr;
             return fh && (fh->containerNode == hiddenRoot || m_scene.isAncestor(hiddenRoot, fh->containerNode));
         };
+        if (isUnderHidden(m_input.keyboardFocus())) {
+            // The fullscreen view gets the keyboard, and not a surface that had it earlier.
+            m_input.setKeyboardReturns({});
+        }
         // The seat treats each of them as unmapped: it cancels a pointer gesture, ends a pointer
         // constraint and a tablet focus, and clears the pointer and keyboard focus.
         m_wlSeat.onSurfaceUnmapped(lh->surface);
@@ -20444,7 +20495,7 @@ bool Compositor::focusLayerSurface(SurfaceId surface)
     if (const SurfaceId exclusive = exclusiveLayerKeyboardTarget(); exclusive.isValid() && exclusive != surface) {
         return false;
     }
-    m_wlSeat.setKeyboardFocus(surface);
+    moveKeyboardToLayer(surface);
     // A window that waits for the focus must not take it back.
     m_pendingFfmView = ViewId{};
     m_pendingFfmClearFocus = false;
@@ -20473,6 +20524,62 @@ bool Compositor::isDesktopWithKeyboardCovered() const noexcept
     return lh && desktopHasKeyboard() && fullscreenViewCoversOutput(lh->output);
 }
 
+bool Compositor::layerCanHoldKeyboard(SurfaceId surface) const noexcept
+{
+    const SurfaceHot* const sh = m_surfaces.hot(surface);
+    if (!sh || sh->role != SurfaceRole::LayerSurface || !canLayerHaveKeyboard(sh->layerSurface)) {
+        return false;
+    }
+    const LayerSurfaceHot* const lh = m_layerSurfaces.hot(sh->layerSurface);
+    const bool isBelowWindows =
+        lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND || lh->layer == ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+    return !lh->hiddenByFullscreen && !(isBelowWindows && fullscreenViewCoversOutput(lh->output));
+}
+
+void Compositor::moveKeyboardToLayer(SurfaceId surface)
+{
+    const SurfaceId before = m_input.keyboardFocus();
+    if (before == surface) {
+        return;
+    }
+    std::vector<SurfaceId> returns = m_input.keyboardReturns();
+    std::erase(returns, before);
+    returns.push_back(before);
+    std::erase(returns, surface);
+    forgetLayersWithoutKeyboard(returns);
+    // A window that waits for the focus must not take it back.
+    m_pendingFfmView = ViewId{};
+    m_pendingFfmClearFocus = false;
+    m_pendingFfmDeadlineNs = 0;
+    m_wlSeat.setKeyboardFocus(surface);
+    m_input.setKeyboardReturns(std::move(returns));
+}
+
+void Compositor::forgetLayersWithoutKeyboard(std::vector<SurfaceId>& surfaces) const
+{
+    std::erase_if(surfaces, [this](SurfaceId id) {
+        const SurfaceHot* const sh = m_surfaces.hot(id);
+        return !sh || sh->role != SurfaceRole::LayerSurface || !canLayerHaveKeyboard(sh->layerSurface);
+    });
+}
+
+bool Compositor::giveKeyboardToEarlierLayer()
+{
+    std::vector<SurfaceId> returns = m_input.keyboardReturns();
+    forgetLayersWithoutKeyboard(returns);
+    if (returns.empty()) {
+        return false;
+    }
+    const SurfaceId latest = returns.back();
+    if (!layerCanHoldKeyboard(latest)) {
+        // A fullscreen view covers it. The user looks at that one, and not at an older surface on another output.
+        m_input.setKeyboardReturns({});
+        return false;
+    }
+    moveKeyboardToLayer(latest);
+    return true;
+}
+
 void Compositor::updateLayerKeyboardFocus()
 {
     if (m_sessionLocked) {
@@ -20480,28 +20587,42 @@ void Compositor::updateLayerKeyboardFocus()
         focusLockSurface();
         return;
     }
-    if (hasExclusiveOverlayKeyboard()) {
-        if (m_input.keyboardFocus().isValid()) {
-            m_wlSeat.setKeyboardFocus({});
-        }
+    const SurfaceId curFocus = m_input.keyboardFocus();
+    std::vector<SurfaceId> returns = m_input.keyboardReturns();
+    const bool hasOverlay = hasExclusiveOverlayKeyboard();
+    if (hasOverlay && curFocus.isValid()) {
+        // The surface gets the keyboard back after the overlay of Phosphor.
+        std::erase(returns, curFocus);
+        returns.push_back(curFocus);
+        m_wlSeat.setKeyboardFocus({});
+    }
+    forgetLayersWithoutKeyboard(returns);
+    m_input.setKeyboardReturns(std::move(returns));
+    if (hasOverlay) {
         return;
     }
     const SurfaceId exclusiveTarget = exclusiveLayerKeyboardTarget();
     if (exclusiveTarget.isValid()) {
-        m_wlSeat.setKeyboardFocus(exclusiveTarget);
+        moveKeyboardToLayer(exclusiveTarget);
         return;
     }
 
     // Preserve focus on a mapped layer surface that takes the keyboard across unrelated layer commits.
-    // Restore focus to the active visible view only when focus is empty or held by an
-    // unmapped/closed/NONE layer surface.
-    const SurfaceId curFocus = m_input.keyboardFocus();
+    // Restore focus only when it is empty or held by an unmapped/closed/NONE layer surface: to the layer surface that
+    // had it before that one, and else to the active visible view.
     const SurfaceHot* const curHot = curFocus.isValid() ? m_surfaces.hot(curFocus) : nullptr;
-    bool shouldRestoreViewFocus = !curFocus.isValid();
+    const bool isCovered = isDesktopWithKeyboardCovered();
+    bool shouldRestoreFocus = !curFocus.isValid();
     if (curHot && curHot->role == SurfaceRole::LayerSurface) {
-        shouldRestoreViewFocus = !canLayerHaveKeyboard(curHot->layerSurface) || isDesktopWithKeyboardCovered();
+        shouldRestoreFocus = !canLayerHaveKeyboard(curHot->layerSurface) || isCovered;
     }
-    if (shouldRestoreViewFocus) {
+    if (shouldRestoreFocus) {
+        if (isCovered) {
+            // The user looks at the fullscreen window now, and not at the desktop of another output.
+            m_input.setKeyboardReturns({});
+        } else if (giveKeyboardToEarlierLayer()) {
+            return;
+        }
         const ViewId av = m_input.activeView();
         if (const ViewHot* const vh = av.isValid() ? m_views.hot(av) : nullptr;
             vh && isViewVisibleOnActiveWorkspace(av)) {
